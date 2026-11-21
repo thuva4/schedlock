@@ -1,0 +1,21 @@
+[package]
+name = "schedlock-core"
+description = "Scheduling, leases, retry policies and the in-memory store for schedlock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+conformance = []
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+croner.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true

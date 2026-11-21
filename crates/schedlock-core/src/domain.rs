@@ -1,0 +1,238 @@
+use crate::{DateTime, Utc, Uuid};
+use chrono::{Datelike, TimeDelta};
+use croner::{
+    CronError,
+    parser::{CronParser, Seconds, Year},
+};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use thiserror::Error;
+
+pub type JobPayload = serde_json::Value;
+pub type Result<T> = std::result::Result<T, SchedError>;
+pub type Timestamp = DateTime<Utc>;
+
+#[derive(Debug, Error)]
+pub enum SchedError {
+    #[error("invalid scheduler input: {0}")]
+    Invalid(&'static str),
+    #[error("cron: {0}")]
+    Cron(#[from] CronError),
+    #[error("lease expired or replaced")]
+    LeaseLost,
+    #[error("trigger already exists")]
+    Duplicate,
+    #[error("store: {0}")]
+    Store(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl SchedError {
+    pub fn store(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Store(Box::new(error))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MisfirePolicy {
+    /// Collapse all due ticks into one invocation.
+    #[default]
+    FireOnceNow,
+    /// Advance directly to the next future tick.
+    SkipMissed,
+    /// Claim each due tick in order, without overlapping occurrences.
+    CatchUpAll,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RetryPolicy {
+    /// Extra attempts after the initial invocation.
+    pub max_retries: u32,
+    pub base: Duration,
+    pub cap: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 0,
+            base: Duration::from_secs(1),
+            cap: Duration::from_secs(60),
+        }
+    }
+}
+
+impl RetryPolicy {
+    pub(crate) fn delay(&self, retries: u32) -> Duration {
+        let multiplier = 1u128.checked_shl(retries).unwrap_or(u128::MAX);
+        Duration::from_micros(
+            self.base
+                .as_micros()
+                .saturating_mul(multiplier)
+                .min(self.cap.as_micros()) as u64,
+        )
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Schedule {
+    Once(Timestamp),
+    Interval {
+        first: Timestamp,
+        every: Duration,
+    },
+    Cron {
+        expression: String,
+        after: Timestamp,
+    },
+}
+
+/// Return the first UTC tick strictly after the supplied time, or None at exhaustion.
+///
+/// # Errors
+/// Returns an error for malformed expressions or an invalid date.
+pub fn next_cron_tick(expression: &str, after: Timestamp) -> Result<Option<Timestamp>> {
+    let parser = match expression.split_whitespace().count() {
+        5 => CronParser::builder()
+            .seconds(Seconds::Disallowed)
+            .year(Year::Disallowed),
+        7 => CronParser::builder()
+            .seconds(Seconds::Required)
+            .year(Year::Required)
+            .alternative_weekdays(true),
+        _ => return Err(SchedError::Invalid("expected five or seven cron fields")),
+    };
+    let cron = parser.build().parse(expression)?;
+    match cron.find_next_occurrence(&after, false) {
+        Ok(t) => Ok(Some(t)),
+        Err(CronError::TimeSearchLimitExceeded) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn micros(d: Duration) -> Result<i64> {
+    if d.is_zero() || !d.subsec_nanos().is_multiple_of(1000) {
+        return Err(SchedError::Invalid("expected positive whole microseconds"));
+    }
+    d.as_micros()
+        .try_into()
+        .map_err(|_| SchedError::Invalid("duration too large"))
+}
+
+pub(crate) fn truncate(t: Timestamp) -> Timestamp {
+    DateTime::from_timestamp_micros(t.timestamp_micros()).unwrap()
+}
+
+pub(crate) fn add(t: Timestamp, d: Duration) -> Result<Timestamp> {
+    t.checked_add_signed(TimeDelta::microseconds(micros(d)?))
+        .filter(|t| t.year() <= 9999)
+        .ok_or(SchedError::Invalid("timestamp overflow"))
+}
+
+impl Schedule {
+    pub(crate) fn first(&self) -> Result<Timestamp> {
+        let first = match self {
+            Self::Once(t) => *t,
+            Self::Interval { first, every } => {
+                micros(*every)?;
+                *first
+            }
+            Self::Cron { expression, after } => next_cron_tick(expression, *after)?
+                .ok_or(SchedError::Invalid("cron has no future tick"))?,
+        };
+        if !(1000..=9999).contains(&first.year()) {
+            return Err(SchedError::Invalid("timestamp outside supported range"));
+        }
+        Ok(truncate(first))
+    }
+
+    // Jump straight over gaps, even for microsecond intervals after long downtime.
+    pub(crate) fn successor(
+        &self,
+        scheduled: Timestamp,
+        cutoff: Timestamp,
+    ) -> Result<Option<Timestamp>> {
+        match self {
+            Self::Once(_) => Ok(None),
+            Self::Cron { expression, .. } => next_cron_tick(expression, cutoff),
+            Self::Interval { every, .. } => {
+                let step = micros(*every)?;
+                let elapsed = cutoff.timestamp_micros() - scheduled.timestamp_micros();
+                let remaining = step - elapsed % step;
+                Ok(cutoff
+                    .checked_add_signed(TimeDelta::microseconds(remaining))
+                    .filter(|t| t.year() <= 9999))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Trigger {
+    pub id: Uuid,
+    pub handler: String,
+    pub payload: JobPayload,
+    pub schedule: Schedule,
+    pub misfire: MisfirePolicy,
+    pub grace: Duration,
+    pub retry: RetryPolicy,
+}
+
+impl Trigger {
+    pub fn new(handler: impl Into<String>, schedule: Schedule) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            handler: handler.into(),
+            payload: JobPayload::Null,
+            schedule,
+            misfire: MisfirePolicy::default(),
+            grace: Duration::from_secs(1),
+            retry: RetryPolicy::default(),
+        }
+    }
+
+    pub fn once(handler: impl Into<String>, at: Timestamp) -> Self {
+        Self::new(handler, Schedule::Once(at))
+    }
+
+    /// # Errors
+    /// Returns an error if the delay is zero, imprecise or overflows.
+    pub fn delayed(handler: impl Into<String>, base: Timestamp, delay: Duration) -> Result<Self> {
+        Ok(Self::once(handler, add(base, delay)?))
+    }
+
+    pub fn interval(handler: impl Into<String>, first: Timestamp, every: Duration) -> Self {
+        Self::new(handler, Schedule::Interval { first, every })
+    }
+
+    pub fn cron(
+        handler: impl Into<String>,
+        expression: impl Into<String>,
+        after: Timestamp,
+    ) -> Self {
+        Self::new(
+            handler,
+            Schedule::Cron {
+                expression: expression.into(),
+                after,
+            },
+        )
+    }
+
+    #[must_use]
+    pub fn payload(mut self, payload: impl Into<JobPayload>) -> Self {
+        self.payload = payload.into();
+        self
+    }
+
+    pub(crate) fn validate(&self) -> Result<Timestamp> {
+        if self.handler.trim().is_empty()
+            || self.retry.max_retries > i32::MAX as u32
+            || self.retry.base > self.retry.cap
+        {
+            return Err(SchedError::Invalid("invalid handler or retry settings"));
+        }
+        micros(self.retry.base)?;
+        micros(self.retry.cap)?;
+        self.schedule.first()
+    }
+}
