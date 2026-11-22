@@ -1,0 +1,12 @@
+[package]
+name = "schedlock"
+description = "Async Rust job scheduler with renewable leases and optional SQL stores"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+schedlock-core.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
