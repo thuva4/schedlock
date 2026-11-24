@@ -5,8 +5,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+postgres = ["dep:schedlock-postgres"]
+
 [dependencies]
 schedlock-core.workspace = true
+schedlock-postgres = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio.workspace = true
