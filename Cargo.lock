@@ -1971,6 +1971,7 @@ name = "schedlock"
 version = "0.1.0"
 dependencies = [
  "schedlock-core",
+ "schedlock-mariadb",
  "schedlock-postgres",
  "tokio",
 ]
@@ -1989,6 +1990,18 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "schedlock-mariadb"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "schedlock-core",
+ "sqlx",
+ "testcontainers",
+ "tokio",
 ]
 
 [[package]]
