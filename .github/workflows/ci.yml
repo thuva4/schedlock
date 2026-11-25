@@ -1,0 +1,49 @@
+name: CI
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  RUST_BACKTRACE: 1
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --all-features --locked
+      - run: cargo check -p schedlock --no-default-features --locked
+      - run: cargo check -p schedlock --features postgres --locked
+      - run: cargo check -p schedlock --features mariadb --locked
+      - run: cargo doc --no-deps --workspace --all-features --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+  database:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { backend: postgres, tag: '14' }
+          - { backend: postgres, tag: '16' }
+          - { backend: mariadb, tag: '10.6' }
+          - { backend: mariadb, tag: '11.4' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.backend }}
+      - run: cargo test --locked -p schedlock-${{ matrix.backend }} --test cluster -- --ignored --nocapture
+        env:
+          DB_TAG: ${{ matrix.tag }}

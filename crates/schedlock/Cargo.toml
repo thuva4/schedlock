@@ -7,10 +7,12 @@ license.workspace = true
 
 [features]
 postgres = ["dep:schedlock-postgres"]
+mariadb = ["dep:schedlock-mariadb"]
 
 [dependencies]
 schedlock-core.workspace = true
 schedlock-postgres = { workspace = true, optional = true }
+schedlock-mariadb = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio.workspace = true
