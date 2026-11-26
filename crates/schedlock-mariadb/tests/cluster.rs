@@ -35,4 +35,7 @@ async fn cluster() {
     store.migrate().await.unwrap();
     store.migrate().await.unwrap();
     conformance::clustered_claims(store.clone()).await;
+    conformance::recovery(store.clone()).await;
+    conformance::recurrence(store.clone()).await;
+    conformance::drain(store).await;
 }
