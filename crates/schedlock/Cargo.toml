@@ -4,6 +4,8 @@ description = "Async Rust job scheduler with renewable leases and optional SQL s
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
 
 [features]
 postgres = ["dep:schedlock-postgres"]
