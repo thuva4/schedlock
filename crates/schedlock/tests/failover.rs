@@ -1,0 +1,96 @@
+//! Driven by scripts/failover.sh against two disposable, replicated databases.
+#![cfg(all(feature = "postgres", feature = "mariadb"))]
+
+use schedlock::*;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+#[tokio::test]
+#[ignore = "requires the failover harness"]
+async fn promote_replica() {
+    let url = std::env::var("SCHEDLOCK_TEST_WRITER").unwrap();
+    let store: Arc<dyn AdminStore> = if url.starts_with("postgres:") {
+        let db = PostgresStore::connect(&url).await.unwrap();
+        db.migrate().await.unwrap();
+        Arc::new(db)
+    } else {
+        let db = MariaDbStore::connect(&url).await.unwrap();
+        db.migrate().await.unwrap();
+        Arc::new(db)
+    };
+    let trigger = Trigger::once("probe", Utc::now() - Duration::from_secs(10));
+    let id = trigger.id;
+    store.insert(trigger).await.unwrap();
+    let mut scheduler = Scheduler::new(
+        store.clone(),
+        Config {
+            poll_interval: Duration::from_millis(100),
+            lease_duration: Duration::from_secs(4),
+            heartbeat_interval: Duration::from_millis(500),
+            concurrency: 2,
+        },
+    )
+    .unwrap()
+    .with_resilience(Resilience {
+        store_timeout: Duration::from_secs(1),
+        max_poll_backoff: Duration::from_secs(2),
+        ..Resilience::default()
+    })
+    .unwrap();
+    let metrics = scheduler.metrics();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let stop = CancellationToken::new();
+    let done = stop.clone();
+    scheduler.register("probe", move |job| {
+        let done = done.clone();
+        let attempt = count.fetch_add(1, Ordering::SeqCst);
+        async move {
+            assert_eq!(job.id, id);
+            if attempt == 0 {
+                // The harness kills the old primary after this claim replicates.
+                std::future::pending::<()>().await;
+            }
+            done.cancel();
+            Ok(())
+        }
+    });
+    let result = tokio::time::timeout(Duration::from_secs(100), scheduler.run(stop))
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(SchedError::LeaseLost)), "{result:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        store.get(id).await.unwrap().unwrap().state,
+        State::Completed
+    );
+    let events = store.history(id, 0, 100).await.unwrap();
+    assert_eq!(
+        events.iter().map(|e| e.event.kind).collect::<Vec<_>>(),
+        [
+            EventKind::Claimed,
+            EventKind::Reclaimed,
+            EventKind::Succeeded
+        ]
+    );
+    assert!(
+        events
+            .iter()
+            .all(|e| e.event.scheduled_at == events[0].event.scheduled_at)
+    );
+    assert!(
+        metrics
+            .prometheus()
+            .contains("schedlock_lease_losses_total 1\n")
+    );
+    assert!(
+        !metrics
+            .prometheus()
+            .contains("schedlock_store_errors_total 0\n")
+    );
+}

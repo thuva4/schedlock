@@ -186,7 +186,7 @@ impl Record {
                     self.state = State::Failed;
                 } else {
                     self.state = State::DeadLetter;
-                    self.resume_at = None;
+                    // Preserve the successor for a later administrative replay.
                 }
                 // Keep the diagnostic within MariaDB TEXT and PostgreSQL text limits.
                 self.last_error = Some(error.chars().filter(|c| *c != '\0').take(8192).collect());
@@ -231,9 +231,30 @@ pub trait JobStore: Send + Sync + 'static {
     }
 }
 
+/// Validate batch parameters before classifying any per-row scheduling errors.
+#[doc(hidden)]
+pub fn validate_claim(now: Timestamp, ttl: Duration) -> Result<()> {
+    add(now, ttl).map(|_| ())
+}
+
+#[derive(Default)]
+struct MemoryData {
+    rows: HashMap<Uuid, (Record, Control)>,
+    events: std::collections::BTreeMap<i64, (Uuid, Event)>,
+    sequence: i64,
+}
+
+impl MemoryData {
+    fn log(&mut self, id: Uuid, event: Event) {
+        self.sequence += 1;
+        self.events.insert(self.sequence, (id, event));
+    }
+}
+
 pub struct MemoryStore {
-    rows: Mutex<HashMap<Uuid, Record>>,
+    data: Mutex<MemoryData>,
     clock: Box<dyn Fn() -> Timestamp + Send + Sync>,
+    jitter: Jitter,
 }
 
 impl Default for MemoryStore {
@@ -245,9 +266,16 @@ impl Default for MemoryStore {
 impl MemoryStore {
     pub fn with_clock(clock: impl Fn() -> Timestamp + Send + Sync + 'static) -> Self {
         Self {
-            rows: Mutex::default(),
+            data: Mutex::default(),
             clock: Box::new(clock),
+            jitter: Jitter::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_retry_jitter(mut self, jitter: Jitter) -> Self {
+        self.jitter = jitter;
+        self
     }
 }
 
@@ -255,49 +283,133 @@ impl MemoryStore {
 impl JobStore for MemoryStore {
     async fn insert(&self, trigger: Trigger) -> Result<()> {
         let row = Record::pending(trigger)?;
-        let mut rows = self.rows.lock().await;
-        if rows.contains_key(&row.trigger.id) {
+        let mut data = self.data.lock().await;
+        if data.rows.contains_key(&row.trigger.id) {
             return Err(SchedError::Duplicate);
         }
-        rows.insert(row.trigger.id, row);
+        data.rows.insert(row.trigger.id, (row, Control::Active));
         Ok(())
     }
 
     async fn get(&self, id: Uuid) -> Result<Option<Record>> {
-        Ok(self.rows.lock().await.get(&id).cloned())
+        Ok(self.data.lock().await.rows.get(&id).map(|(r, _)| r.clone()))
     }
 
     async fn claim_due_triggers(&self, limit: u32, ttl: Duration) -> Result<Vec<Claim>> {
-        let mut rows = self.rows.lock().await;
+        let mut data = self.data.lock().await;
         let now = truncate((self.clock)());
-        let mut due: Vec<_> = rows
+        validate_claim(now, ttl)?;
+        let mut due: Vec<_> = data
+            .rows
             .values()
-            .filter_map(|row| {
+            .filter(|(_, control)| *control == Control::Active)
+            .filter_map(|(row, _)| {
                 row.due_at()
-                    .filter(|at| *at <= now)
-                    .map(|at| (at, row.trigger.id))
+                    .filter(|t| *t <= now)
+                    .map(|t| (t, row.trigger.id))
             })
             .collect();
         due.sort_unstable();
-        let mut changed = Vec::new();
         let mut claims = Vec::new();
         for (_, id) in due.into_iter().take(limit as usize) {
-            let mut row = rows[&id].clone();
-            if let Some(claim) = row.claim(now, ttl)? {
-                claims.push(claim);
-            }
-            changed.push((id, row));
+            let row = &mut data.rows.get_mut(&id).unwrap().0;
+            let event = match row.claim_event(now, ttl) {
+                Ok((claim, event)) => {
+                    claims.extend(claim);
+                    event
+                }
+                Err(_) => {
+                    row.state = State::DeadLetter;
+                    row.lease_id = None;
+                    row.locked_until = None;
+                    row.last_error = Some("invalid stored schedule".into());
+                    Event::new(now, row.scheduled_at, row.retries, EventKind::Quarantined)
+                }
+            };
+            data.log(id, event);
         }
-        rows.extend(changed);
         Ok(claims)
     }
 
     async fn update(&self, lease: Lease, update: Update) -> Result<()> {
-        let mut rows = self.rows.lock().await;
-        rows.get_mut(&lease.id).ok_or(SchedError::LeaseLost)?.apply(
-            lease,
-            truncate((self.clock)()),
-            update,
-        )
+        let mut data = self.data.lock().await;
+        let row = &mut data.rows.get_mut(&lease.id).ok_or(SchedError::LeaseLost)?.0;
+        if let Some(event) =
+            row.update_event(lease, truncate((self.clock)()), update, self.jitter)?
+        {
+            data.log(lease.id, event);
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl AdminStore for MemoryStore {
+    async fn administer(&self, id: Uuid, command: Command) -> Result<()> {
+        let mut data = self.data.lock().await;
+        let (row, control) = data
+            .rows
+            .get_mut(&id)
+            .ok_or(SchedError::Invalid("unknown trigger"))?;
+        let event = row.administer(control, command, truncate((self.clock)()))?;
+        data.log(id, event);
+        Ok(())
+    }
+
+    async fn list(
+        &self,
+        state: Option<State>,
+        after: Option<Uuid>,
+        limit: u32,
+    ) -> Result<Vec<Summary>> {
+        let data = self.data.lock().await;
+        let mut rows: Vec<_> = data
+            .rows
+            .iter()
+            .filter_map(|(&id, (row, control))| {
+                (after.is_none_or(|cursor| id > cursor) && state.is_none_or(|s| s == row.state))
+                    .then_some(Summary {
+                        id,
+                        state: row.state,
+                        control: *control,
+                        scheduled_at: row.scheduled_at,
+                    })
+            })
+            .collect();
+        rows.sort_unstable_by_key(|r| r.id);
+        rows.truncate(limit.min(1000) as usize);
+        Ok(rows)
+    }
+
+    async fn history(&self, id: Uuid, after: i64, limit: u32) -> Result<Vec<HistoryEntry>> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        Ok(self
+            .data
+            .lock()
+            .await
+            .events
+            .range((Excluded(after), Unbounded))
+            .filter(|(_, (key, _))| *key == id)
+            .take(limit.min(1000) as usize)
+            .map(|(&sequence, (_, event))| HistoryEntry {
+                sequence,
+                event: event.clone(),
+            })
+            .collect())
+    }
+
+    async fn prune_history(&self, before: Timestamp) -> Result<u64> {
+        let mut data = self.data.lock().await;
+        let ids: Vec<_> = data
+            .events
+            .iter()
+            .filter(|(_, (_, e))| e.at < before)
+            .take(1000)
+            .map(|(&key, _)| key)
+            .collect();
+        for key in &ids {
+            data.events.remove(key);
+        }
+        Ok(ids.len() as u64)
     }
 }

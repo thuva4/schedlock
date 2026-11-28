@@ -1,4 +1,4 @@
-use schedlock_core::conformance;
+use schedlock_core::*;
 use schedlock_postgres::PostgresStore;
 use std::{sync::Arc, time::Duration};
 use testcontainers::{GenericImage, ImageExt, core::IntoContainerPort, runners::AsyncRunner};
@@ -29,10 +29,46 @@ async fn cluster() {
     })
     .await
     .unwrap();
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let mut original = sqlx::migrate!();
+    original.migrations.to_mut().truncate(1);
+    original.run(&pool).await.unwrap();
+    let due = Utc::now() - chrono::Duration::minutes(1);
+    let old = Trigger::once("legacy", due).payload("legacy");
+    let legacy_id = old.id;
+    store.insert(old).await.unwrap();
     store.migrate().await.unwrap();
     store.migrate().await.unwrap();
+    let upgraded = store.get(legacy_id).await.unwrap().unwrap();
+    assert_eq!(upgraded.trigger.payload, "legacy");
+    assert_eq!(upgraded.state, State::Pending);
+    let corrupt = Trigger::once("invalid", due - chrono::Duration::minutes(2));
+    let bad = corrupt.id;
+    store.insert(corrupt).await.unwrap();
+    sqlx::query("UPDATE schedlock_triggers SET definition = '{}' WHERE id = $1")
+        .bind(bad.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let claims = store
+        .claim_due_triggers(2, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].job.id, legacy_id);
+    store.complete_trigger(claims[0].lease).await.unwrap();
+    assert_eq!(
+        store.history(bad, 0, 1).await.unwrap()[0].event.kind,
+        EventKind::Quarantined
+    );
+    store.administer(bad, Command::Discard).await.unwrap();
+    conformance::administration(store.clone()).await;
     conformance::clustered_claims(store.clone()).await;
     conformance::recovery(store.clone()).await;
     conformance::recurrence(store.clone()).await;
+    if let Ok(seconds) = std::env::var("LOAD_SECONDS") {
+        conformance::sustained_load(store.clone(), Duration::from_secs(seconds.parse().unwrap()))
+            .await;
+    }
     conformance::drain(store).await;
 }

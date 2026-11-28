@@ -21,3 +21,12 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+opentelemetry = { version = "0.31", default-features = false, features = ["trace"], optional = true }
+rand = "0.9"
+
+[dev-dependencies]
+opentelemetry_sdk = { version = "0.31", default-features = false, features = ["trace", "testing"] }
+
+[[bench]]
+name = "throughput"
+harness = false
