@@ -1,12 +1,16 @@
 //! Shared scheduling rules, async runtime and in-memory store for schedlock.
 //! See [`Scheduler`] and [`JobStore`] for the runtime and persistence contracts.
 
+mod admin;
 mod domain;
+mod metrics;
 mod scheduler;
 mod store;
 
+pub use admin::*;
 pub use chrono::{DateTime, Utc};
 pub use domain::*;
+pub use metrics::Metrics;
 pub use scheduler::*;
 pub use store::*;
 pub use tokio_util::sync::CancellationToken;

@@ -224,6 +224,12 @@ impl Trigger {
         self
     }
 
+    /// # Errors
+    /// Rejects invalid definitions, including corrupted persisted schedules.
+    pub fn validate_definition(&self) -> Result<()> {
+        self.validate().map(|_| ())
+    }
+
     pub(crate) fn validate(&self) -> Result<Timestamp> {
         if self.handler.trim().is_empty()
             || self.retry.max_retries > i32::MAX as u32

@@ -8,6 +8,7 @@ repository.workspace = true
 readme.workspace = true
 
 [features]
+opentelemetry = ["schedlock-core/opentelemetry"]
 postgres = ["dep:schedlock-postgres"]
 mariadb = ["dep:schedlock-mariadb"]
 
