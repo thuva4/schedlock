@@ -27,10 +27,10 @@ struct Inner {
 #[derive(Default, Clone)]
 pub struct Metrics(Arc<Inner>);
 
-pub(crate) struct Active(Metrics);
+pub(crate) struct Active(Arc<Inner>);
 impl Drop for Active {
     fn drop(&mut self) {
-        self.0.0.active.fetch_sub(1, Relaxed);
+        self.0.active.fetch_sub(1, Relaxed);
     }
 }
 
@@ -38,7 +38,7 @@ impl Metrics {
     pub(crate) fn start(&self) -> Active {
         self.0.claims.fetch_add(1, Relaxed);
         self.0.active.fetch_add(1, Relaxed);
-        Active(self.clone())
+        Active(self.0.clone())
     }
     pub(crate) fn store_error(&self) {
         self.0.errors.fetch_add(1, Relaxed);
