@@ -40,6 +40,16 @@ async fn cluster() {
     let old = Trigger::once("legacy", due).payload("legacy");
     let legacy_id = old.id;
     store.insert(old).await.unwrap();
+    let recurring = Trigger::interval("legacy-replay", due, Duration::from_secs(3600));
+    let replay_id = recurring.id;
+    store.insert(recurring).await.unwrap();
+    sqlx::query(
+        "UPDATE schedlock_triggers SET state = 'DeadLetter', resume_at = NULL WHERE id = ?",
+    )
+    .bind(replay_id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
     store.migrate().await.unwrap();
     store.migrate().await.unwrap();
     let upgraded = store.get(legacy_id).await.unwrap().unwrap();
@@ -65,6 +75,22 @@ async fn cluster() {
         EventKind::Quarantined
     );
     store.administer(bad, Command::Discard).await.unwrap();
+    store.administer(replay_id, Command::Replay).await.unwrap();
+    let replay = store
+        .claim_due_triggers(1, Duration::from_secs(10))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(replay.job.id, replay_id);
+    store.complete_trigger(replay.lease).await.unwrap();
+    let resumed = store.get(replay_id).await.unwrap().unwrap();
+    assert_eq!(resumed.state, State::Pending);
+    assert_eq!(
+        resumed.scheduled_at,
+        replay.job.scheduled_at + Duration::from_secs(3600)
+    );
+    store.administer(replay_id, Command::Cancel).await.unwrap();
     conformance::administration(store.clone()).await;
     conformance::clustered_claims(store.clone()).await;
     conformance::recovery(store.clone()).await;

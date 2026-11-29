@@ -79,6 +79,7 @@ impl Scheduler {
     pub fn new(store: Arc<dyn JobStore>, config: Config) -> Result<Self> {
         if config.concurrency == 0
             || config.poll_interval.is_zero()
+            || Instant::now().checked_add(config.poll_interval).is_none()
             || config.heartbeat_interval.is_zero()
             || config.heartbeat_interval >= config.lease_duration
         {

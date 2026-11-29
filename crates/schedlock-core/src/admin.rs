@@ -167,6 +167,16 @@ impl Record {
             }
             Command::Replay if self.state == State::DeadLetter => {
                 self.trigger.validate()?;
+                // Before 0002, exhausting retries cleared the frozen successor.
+                // Only rebuild a missing one. A new dead letter keeps its original tick.
+                if self.resume_at.is_none() {
+                    let cutoff = if self.trigger.misfire == MisfirePolicy::CatchUpAll {
+                        self.scheduled_at
+                    } else {
+                        now.max(self.scheduled_at)
+                    };
+                    self.resume_at = self.trigger.schedule.successor(self.scheduled_at, cutoff)?;
+                }
                 self.state = State::Failed;
                 self.available_at = now;
                 self.retries = 0;

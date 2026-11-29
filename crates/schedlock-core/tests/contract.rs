@@ -166,3 +166,23 @@ async fn missing_and_panicking_handlers_are_isolated() {
         assert_eq!(store.get(id).await.unwrap().unwrap().state, expected);
     }
 }
+
+#[test]
+fn replay_restores_missing_legacy_successor() {
+    for (policy, next) in [
+        (MisfirePolicy::FireOnceNow, 40),
+        (MisfirePolicy::SkipMissed, 40),
+        (MisfirePolicy::CatchUpAll, 10),
+    ] {
+        let mut trigger = Trigger::interval("legacy", at(0), TTL);
+        trigger.misfire = policy;
+        let mut row = Record::pending(trigger).unwrap();
+        row.state = State::DeadLetter;
+        row.administer(&mut Control::Active, Command::Replay, at(35))
+            .unwrap();
+        let retry = row.claim(at(35), TTL).unwrap().unwrap();
+        assert_eq!(retry.job.scheduled_at, at(0));
+        row.apply(retry.lease, at(36), Update::Complete).unwrap();
+        assert_eq!(row.scheduled_at, at(next));
+    }
+}
