@@ -141,7 +141,7 @@ and upgrades populated databases from the original schema.
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo test --workspace --all-features --locked
+cargo test --locked -p schedlock-core --all-features --test contract --test resilience --test otel
 cargo test -p schedlock-postgres --test cluster -- --ignored
 cargo test -p schedlock-mariadb --test cluster -- --ignored
 ```

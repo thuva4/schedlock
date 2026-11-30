@@ -164,10 +164,11 @@ create disposable database pairs and kill their own primary containers.
 They never use the application's connection URL.
 
 ```sh
-cargo test --locked --workspace --all-features
+cargo test --locked -p schedlock-core --all-features --test contract --test resilience --test otel
 cargo run --locked -p schedlock --example operations
 cargo bench --locked -p schedlock-core --bench throughput
-cargo test --locked -p schedlock-core --release memory_load -- --ignored --nocapture
+DB_BACKEND=postgres cargo test --release --locked -p schedlock --all-features --test capacity -- --ignored --nocapture
+DB_BACKEND=mariadb cargo test --release --locked -p schedlock --all-features --test capacity -- --ignored --nocapture
 LOAD_SECONDS=300 cargo test --locked -p schedlock-postgres --test cluster -- --ignored --nocapture
 LOAD_SECONDS=300 cargo test --locked -p schedlock-mariadb --test cluster -- --ignored --nocapture
 bash scripts/failover.sh postgres
@@ -182,8 +183,38 @@ per database version. Compare repeated runs on deployment hardware using the
 same workload and retain the output. These measurements do not predict
 capacity for production handlers.
 
-The failover drill waits for a running claim on the standby, stops the primary
+The failover drill replicates 256 waiting jobs and a running claim to the standby.
+It stops the primary
 and disconnects the writer for longer than a lease. It then promotes the
 standby and routes the same endpoint to it. The test checks that one worker
 loses ownership, the replacement receives the original occurrence and one
 completion reaches durable history.
+
+## Measure throughput and recovery
+
+The capacity test uses PostgreSQL 16 or MariaDB 11.4 in an isolated container.
+It starts four worker processes on the same runner, each with a 16-connection
+pool shared by the store and its handler, 32 execution slots, 5 ms polling,
+a six-second lease and one-second heartbeats. A separate 16-connection producer
+submits 1 KiB one-shots through the public insert API. Each handler writes a
+durable effect with a unique occurrence key in the same database.
+
+The crash drill kills an additional worker after its effect commits but before
+completion. It requires two deliveries, one effect and one recorded success.
+The capacity phases then offer 1,000 jobs/s for 60 seconds and 10,000 jobs/s
+for five seconds. The baseline drains before the burst. Due times follow a fixed
+schedule even if the producer reaches its limit of 128 outstanding inserts.
+Each phase checks the submitted IDs, scheduled times, delivery counts, worker
+participation and final states. The cutoff count is sampled from the database.
+The summary reports the observation delay, acknowledgements received by the
+deadline, elapsed drain time and due-to-handler p50, p95 and p99.
+
+A green result means the workload completed correctly within the test timeout.
+Check the capacity job summaries separately for throughput. If submissions
+fall behind, inspect pool wait times and insert latency. If acknowledgements
+keep up but completions lag, inspect the oldest due time, database locks,
+transaction times and handler latency. A persistent gap means the queue is
+growing. Verify the target on deployment hardware with realistic payloads,
+network latency, replication and downstream work. Test again with one worker
+unavailable. Define an acceptable p99 delay and burst recovery time before
+using these measurements to size a deployment.
