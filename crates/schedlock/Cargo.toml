@@ -19,3 +19,4 @@ schedlock-mariadb = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio.workspace = true
+testcontainers.workspace = true
