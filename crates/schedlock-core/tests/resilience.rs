@@ -231,3 +231,53 @@ fn retry_jitter_is_bounded_and_optional() {
         }
     }
 }
+
+#[cfg(feature = "conformance")]
+#[tokio::test]
+async fn shared_queue_contract() {
+    conformance::routing(Arc::new(MemoryStore::default())).await;
+}
+
+#[tokio::test]
+async fn readiness_and_draining() {
+    let store = Arc::new(MemoryStore::default());
+    let mut scheduler = Scheduler::new(store.clone(), Config::default())
+        .unwrap()
+        .with_completion_batching();
+    let health = scheduler.health();
+    assert!(!health.is_live() && !health.is_ready());
+    let stop = CancellationToken::new();
+    let release = CancellationToken::new();
+    let began = CancellationToken::new();
+    let (wait, signal) = (release.clone(), began.clone());
+    scheduler.register("wait", move |_| {
+        let (wait, signal) = (wait.clone(), signal.clone());
+        async move {
+            signal.cancel();
+            wait.cancelled().await;
+            Ok(())
+        }
+    });
+    let job = Trigger::once("wait", Utc::now());
+    let id = job.id;
+    store.insert(job).await.unwrap();
+    let running = tokio::spawn(scheduler.run(stop.clone()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        began.cancelled().await;
+        assert!(health.is_live() && health.is_ready());
+        stop.cancel();
+        while health.is_ready() {
+            tokio::task::yield_now().await;
+        }
+        assert!(health.is_live());
+        release.cancel();
+        running.await.unwrap().unwrap();
+        assert!(!health.is_live() && !health.is_ready());
+        assert_eq!(
+            store.get(id).await.unwrap().unwrap().state,
+            State::Completed
+        );
+    })
+    .await
+    .unwrap();
+}

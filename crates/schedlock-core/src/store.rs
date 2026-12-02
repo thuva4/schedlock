@@ -211,6 +211,15 @@ pub trait JobStore: Send + Sync + 'static {
     /// # Errors
     /// Returns an error on invalid timing or a failed transaction.
     async fn claim_due_triggers(&self, limit: u32, ttl: Duration) -> Result<Vec<Claim>>;
+    /// Legacy stores support only the default route.
+    /// # Errors
+    /// Rejects unsupported routes and propagates claim errors.
+    async fn claim_for(&self, worker: &Worker, limit: u32, ttl: Duration) -> Result<Vec<Claim>> {
+        if worker.route != Route::default() {
+            return Err(SchedError::Invalid("store does not support routing"));
+        }
+        self.claim_due_triggers(limit, ttl).await
+    }
     /// # Errors
     /// Returns LeaseLost on stale writes, or a storage or timing error.
     async fn update(&self, lease: Lease, update: Update) -> Result<()>;
@@ -223,6 +232,17 @@ pub trait JobStore: Send + Sync + 'static {
     /// Propagates update errors, including LeaseLost.
     async fn complete_trigger(&self, lease: Lease) -> Result<()> {
         self.update(lease, Update::Complete).await
+    }
+    /// Return one fenced result per lease in request order. SQL stores commit
+    /// the valid rows together. Custom stores can use the sequential fallback.
+    /// # Errors
+    /// Returns transaction errors or per-lease errors.
+    async fn complete_batch(&self, leases: &[Lease]) -> Result<Vec<Result<()>>> {
+        let mut outcomes = Vec::with_capacity(leases.len());
+        for &lease in leases {
+            outcomes.push(self.complete_trigger(lease).await);
+        }
+        Ok(outcomes)
     }
     /// # Errors
     /// Propagates update errors, including LeaseLost.
@@ -242,6 +262,10 @@ struct MemoryData {
     rows: HashMap<Uuid, (Record, Control)>,
     events: std::collections::BTreeMap<i64, (Uuid, Event)>,
     sequence: i64,
+    queues: HashMap<String, u32>,
+    registrations: HashMap<String, Uuid>,
+    routes: HashMap<Uuid, Route>,
+    owners: HashMap<Uuid, String>,
 }
 
 impl MemoryData {
@@ -266,7 +290,10 @@ impl Default for MemoryStore {
 impl MemoryStore {
     pub fn with_clock(clock: impl Fn() -> Timestamp + Send + Sync + 'static) -> Self {
         Self {
-            data: Mutex::default(),
+            data: Mutex::new(MemoryData {
+                queues: HashMap::from([("default".into(), 0)]),
+                ..MemoryData::default()
+            }),
             clock: Box::new(clock),
             jitter: Jitter::default(),
         }
@@ -287,6 +314,7 @@ impl JobStore for MemoryStore {
         if data.rows.contains_key(&row.trigger.id) {
             return Err(SchedError::Duplicate);
         }
+        data.routes.insert(row.trigger.id, Route::default());
         data.rows.insert(row.trigger.id, (row, Control::Active));
         Ok(())
     }
@@ -296,13 +324,41 @@ impl JobStore for MemoryStore {
     }
 
     async fn claim_due_triggers(&self, limit: u32, ttl: Duration) -> Result<Vec<Claim>> {
+        self.claim_for(&Worker::default(), limit, ttl).await
+    }
+
+    async fn claim_for(&self, worker: &Worker, limit: u32, ttl: Duration) -> Result<Vec<Claim>> {
         let mut data = self.data.lock().await;
         let now = truncate((self.clock)());
         validate_claim(now, ttl)?;
+        let route = &worker.route;
+        let cap = *data
+            .queues
+            .get(route.queue())
+            .ok_or(SchedError::Invalid("unknown queue"))?;
+        let limit = if cap == 0 {
+            limit
+        } else {
+            let active = data
+                .rows
+                .values()
+                .filter(|(row, _)| {
+                    data.routes[&row.trigger.id].queue() == route.queue()
+                        && row.locked_until.is_some_and(|until| until > now)
+                })
+                .count();
+            limit.min(cap.saturating_sub(active as u32))
+        };
         let mut due: Vec<_> = data
             .rows
             .values()
-            .filter(|(_, control)| *control == Control::Active)
+            .filter(|(row, control)| {
+                let task = &data.routes[&row.trigger.id];
+                *control == Control::Active
+                    && task.queue() == route.queue()
+                    && task.partition() == route.partition()
+                    && task.revision() <= route.revision()
+            })
             .filter_map(|(row, _)| {
                 row.due_at()
                     .filter(|t| *t <= now)
@@ -326,6 +382,11 @@ impl JobStore for MemoryStore {
                     Event::new(now, row.scheduled_at, row.retries, EventKind::Quarantined)
                 }
             };
+            if row.lease_id.is_some() {
+                data.owners.insert(id, worker.name().into());
+            } else {
+                data.owners.remove(&id);
+            }
             data.log(id, event);
         }
         Ok(claims)
@@ -337,6 +398,7 @@ impl JobStore for MemoryStore {
         if let Some(event) =
             row.update_event(lease, truncate((self.clock)()), update, self.jitter)?
         {
+            data.owners.remove(&lease.id);
             data.log(lease.id, event);
         }
         Ok(())
@@ -352,6 +414,9 @@ impl AdminStore for MemoryStore {
             .get_mut(&id)
             .ok_or(SchedError::Invalid("unknown trigger"))?;
         let event = row.administer(control, command, truncate((self.clock)()))?;
+        if row.lease_id.is_none() {
+            data.owners.remove(&id);
+        }
         data.log(id, event);
         Ok(())
     }
@@ -411,5 +476,79 @@ impl AdminStore for MemoryStore {
             data.events.remove(key);
         }
         Ok(ids.len() as u64)
+    }
+}
+
+#[async_trait]
+impl ClusterStore for MemoryStore {
+    async fn declare_queue(&self, route: &Route, max_active: u32) -> Result<()> {
+        let mut data = self.data.lock().await;
+        if *data
+            .queues
+            .entry(route.queue().into())
+            .or_insert(max_active)
+            != max_active
+        {
+            return Err(SchedError::Invalid("queue policy mismatch"));
+        }
+        Ok(())
+    }
+
+    async fn register_once(
+        &self,
+        key: &ScheduleKey,
+        route: &Route,
+        trigger: Trigger,
+    ) -> Result<Uuid> {
+        let row = Record::pending(trigger)?;
+        let mut data = self.data.lock().await;
+        if let Some(id) = data.registrations.get(key.as_str()) {
+            return Ok(*id);
+        }
+        let id = row.trigger.id;
+        data.insert_rows(route, vec![row])?;
+        data.registrations.insert(key.as_str().into(), id);
+        Ok(id)
+    }
+
+    async fn insert_batch(&self, route: &Route, triggers: Vec<Trigger>) -> Result<()> {
+        let rows = triggers
+            .into_iter()
+            .map(Record::pending)
+            .collect::<Result<_>>()?;
+        self.data.lock().await.insert_rows(route, rows)
+    }
+
+    async fn owner(&self, id: Uuid) -> Result<Option<String>> {
+        let data = self.data.lock().await;
+        Ok(data
+            .owners
+            .get(&id)
+            .filter(|_| {
+                data.rows[&id]
+                    .0
+                    .locked_until
+                    .is_some_and(|until| until > (self.clock)())
+            })
+            .cloned())
+    }
+}
+
+impl MemoryData {
+    fn insert_rows(&mut self, route: &Route, rows: Vec<Record>) -> Result<()> {
+        if !self.queues.contains_key(route.queue()) {
+            return Err(SchedError::Invalid("unknown queue"));
+        }
+        let mut ids = std::collections::HashSet::new();
+        for row in &rows {
+            if self.rows.contains_key(&row.trigger.id) || !ids.insert(row.trigger.id) {
+                return Err(SchedError::Duplicate);
+            }
+        }
+        for row in rows {
+            self.routes.insert(row.trigger.id, route.clone());
+            self.rows.insert(row.trigger.id, (row, Control::Active));
+        }
+        Ok(())
     }
 }

@@ -13,6 +13,9 @@ const BOUNDS_MS: [u64; 8] = [10, 50, 100, 500, 1000, 5000, 30000, 300000];
 #[derive(Default)]
 struct Inner {
     claims: AtomicU64,
+    polls: AtomicU64,
+    poll_errors: AtomicU64,
+    poll_micros: AtomicU64,
     active: AtomicU64,
     success: AtomicU64,
     failures: AtomicU64,
@@ -39,6 +42,15 @@ impl Metrics {
         self.0.claims.fetch_add(1, Relaxed);
         self.0.active.fetch_add(1, Relaxed);
         Active(self.0.clone())
+    }
+    pub(crate) fn poll(&self, duration: Duration, error: bool) {
+        self.0.polls.fetch_add(1, Relaxed);
+        self.0
+            .poll_micros
+            .fetch_add(duration.as_micros() as u64, Relaxed);
+        if error {
+            self.0.poll_errors.fetch_add(1, Relaxed);
+        }
     }
     pub(crate) fn store_error(&self) {
         self.0.errors.fetch_add(1, Relaxed);
@@ -67,6 +79,9 @@ impl Metrics {
         let m = &self.0;
         let mut out = String::new();
         for (name, kind, counter) in [
+            ("polls_total", "counter", &m.polls),
+            ("poll_errors_total", "counter", &m.poll_errors),
+            ("poll_microseconds_total", "counter", &m.poll_micros),
             ("claims_total", "counter", &m.claims),
             ("active", "gauge", &m.active),
             ("successes_total", "counter", &m.success),
