@@ -497,3 +497,133 @@ pub async fn sustained_load(store: Arc<dyn JobStore>, duration: Duration) {
 async fn memory_load() {
     sustained_load(Arc::new(MemoryStore::default()), Duration::from_secs(30)).await;
 }
+
+/// Exercise the cluster contract with competing claimants and mixed revisions.
+/// # Panics
+/// Panics on a registration, routing, ownership or concurrency violation.
+pub async fn routing(store: Arc<dyn ClusterStore>) {
+    let route = Route::new("reports", 0, 1).unwrap();
+    let next = Route::new("reports", 0, 2).unwrap();
+    let other = Route::new("reports", 1, 1).unwrap();
+    let key = ScheduleKey::new("tenant", "report", "daily").unwrap();
+    let due = Utc::now() - chrono::Duration::seconds(5);
+    let mut registrations = JoinSet::new();
+    for _ in 0..8 {
+        let (store, route, key) = (store.clone(), next.clone(), key.clone());
+        registrations.spawn(async move {
+            store.declare_queue(&route, 2).await.unwrap();
+            store
+                .register_once(&key, &route, Trigger::once("report", due))
+                .await
+                .unwrap()
+        });
+    }
+    let id = registrations.join_next().await.unwrap().unwrap();
+    while let Some(result) = registrations.join_next().await {
+        assert_eq!(result.unwrap(), id);
+    }
+    assert!(store.declare_queue(&route, 3).await.is_err());
+    let ttl = Duration::from_secs(30);
+    for target in [&route, &other, &Route::default()] {
+        let worker = Worker::new("old", target.clone()).unwrap();
+        assert!(store.claim_for(&worker, 8, ttl).await.unwrap().is_empty());
+    }
+    let new = Worker::new("new", next.clone()).unwrap();
+    let lease = store
+        .claim_for(&new, 8, ttl)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .lease;
+    assert_eq!(lease.id, id);
+    store.extend_lease(lease, ttl).await.unwrap();
+    assert_eq!(store.owner(id).await.unwrap().as_deref(), Some("new"));
+    let trigger = Trigger::once("second", due);
+    let duplicate = trigger.id;
+    assert!(matches!(
+        store
+            .insert_batch(&route, vec![trigger.clone(), trigger])
+            .await,
+        Err(SchedError::Duplicate)
+    ));
+    assert!(store.get(duplicate).await.unwrap().is_none());
+    for partition in [&route, &other] {
+        store
+            .insert_batch(
+                partition,
+                (0..4).map(|_| Trigger::once("report", due)).collect(),
+            )
+            .await
+            .unwrap();
+    }
+    let mut race = JoinSet::new();
+    for i in 0..8 {
+        let store = store.clone();
+        let w = Worker::new(
+            &format!("pod-{i}"),
+            if i % 2 == 0 {
+                route.clone()
+            } else {
+                other.clone()
+            },
+        )
+        .unwrap();
+        race.spawn(async move { store.claim_for(&w, 10, ttl).await.unwrap() });
+    }
+    let mut won = Vec::new();
+    while let Some(result) = race.join_next().await {
+        won.extend(result.unwrap());
+    }
+    assert_eq!(won.len(), 1);
+    let second = won.pop().unwrap().lease;
+    let stale = Lease {
+        token: Uuid::new_v4(),
+        ..lease
+    };
+    let results = store
+        .complete_batch(&[stale, lease, second, second])
+        .await
+        .unwrap();
+    assert!(matches!(
+        results.as_slice(),
+        [
+            Err(SchedError::LeaseLost),
+            Ok(()),
+            Ok(()),
+            Err(SchedError::LeaseLost)
+        ]
+    ));
+    assert!(store.owner(id).await.unwrap().is_none());
+    assert_eq!(
+        store
+            .register_once(&key, &next, Trigger::once("report", due))
+            .await
+            .unwrap(),
+        id
+    );
+    assert_eq!(
+        store.get(id).await.unwrap().unwrap().state,
+        State::Completed
+    );
+    let mut remaining = 0;
+    for target in [route, other] {
+        let w = Worker::new("drain", target).unwrap();
+        loop {
+            let batch = store.claim_for(&w, 10, ttl).await.unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            assert!(batch.len() <= 2);
+            remaining += batch.len();
+            for claim in batch {
+                store
+                    .administer(claim.lease.id, Command::Cancel)
+                    .await
+                    .unwrap();
+                assert!(store.owner(claim.lease.id).await.unwrap().is_none());
+            }
+        }
+    }
+    assert_eq!(remaining, 7);
+}

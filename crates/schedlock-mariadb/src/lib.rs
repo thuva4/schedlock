@@ -11,7 +11,9 @@ pub use sqlx;
 pub const SCHEMA: &str = concat!(
     include_str!("../migrations/0001_triggers.sql"),
     "\n",
-    include_str!("../migrations/0002_operations.sql")
+    include_str!("../migrations/0002_operations.sql"),
+    "\n",
+    include_str!("../migrations/0003_cluster.sql")
 );
 
 #[derive(Clone)]
@@ -103,7 +105,7 @@ async fn write_locked(conn: &mut MySqlConnection, row: &Record) -> Result<()> {
     sqlx::query(
         "UPDATE schedlock_triggers SET
         state = ?, scheduled_at = ?, available_at = ?, resume_at = ?,
-        lease_id = ?, locked_until = ?, retries = ?, last_error = ?
+        lease_id = ?, locked_until = ?, retries = ?, last_error = ?, lease_owner = IF(lease_id IS NULL,NULL,lease_owner)
         WHERE id = ?",
     )
     .bind(row.state.as_str())
@@ -135,15 +137,7 @@ impl JobStore for MariaDbStore {
         .bind(row.available_at)
         .execute(&self.pool)
         .await
-        .map_err(|e| {
-            if e.as_database_error()
-                .is_some_and(|e| e.is_unique_violation())
-            {
-                SchedError::Duplicate
-            } else {
-                SchedError::store(e)
-            }
-        })?;
+        .map_err(insert_error)?;
         Ok(())
     }
 
@@ -158,23 +152,67 @@ impl JobStore for MariaDbStore {
     }
 
     async fn claim_due_triggers(&self, limit: u32, ttl: Duration) -> Result<Vec<Claim>> {
-        let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
+        self.claim_for(&Worker::default(), limit, ttl).await
+    }
+
+    async fn claim_for(&self, worker: &Worker, limit: u32, ttl: Duration) -> Result<Vec<Claim>> {
+        let route = &worker.route;
+        // Range scans at REPEATABLE READ can gap-lock concurrent inserts.
+        use sqlx::Acquire;
+        let mut conn = self.pool.acquire().await.map_err(SchedError::store)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *conn)
+            .await
+            .map_err(SchedError::store)?;
+        let mut tx = conn.begin().await.map_err(SchedError::store)?;
+        // Limited queues serialize admissions and renewals. No queue mutex
+        // is needed for the immutable, unlimited default queue.
+        let cap = if route.queue() == "default" {
+            0
+        } else {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT max_active FROM schedlock_queues WHERE name=? FOR UPDATE",
+            )
+            .bind(route.queue())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(SchedError::store)?
+            .ok_or(SchedError::Invalid("unknown queue"))?
+        };
         let at = now(&mut tx).await?;
         validate_claim(at, ttl)?;
+        let limit = if cap == 0 {
+            limit
+        } else {
+            let active: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM schedlock_triggers WHERE queue_name=? AND locked_until>?",
+            )
+            .bind(route.queue())
+            .bind(at)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(SchedError::store)?;
+            i64::from(limit).min((cap - active).max(0)) as u32
+        };
+        if limit == 0 {
+            tx.commit().await.map_err(SchedError::store)?;
+            return Ok(Vec::new());
+        }
         let rows = sqlx::query(
-            "SELECT * FROM schedlock_triggers
-            WHERE control = 'Active' AND ((state IN ('Pending', 'Failed') AND available_at <= ?)
-               OR (state = 'Running' AND locked_until <= ?))
-            ORDER BY COALESCE(locked_until, available_at), id
-            LIMIT ? FOR UPDATE SKIP LOCKED",
+            "SELECT * FROM schedlock_triggers FORCE INDEX (schedlock_due)
+            WHERE queue_name=? AND partition_id=? AND min_revision<=? AND due_at<=?
+            ORDER BY due_at, id LIMIT ? FOR UPDATE SKIP LOCKED",
         )
-        .bind(at)
+        .bind(route.queue())
+        .bind(i32::from(route.partition()))
+        .bind(i32::from(route.revision()))
         .bind(at)
         .bind(i64::from(limit))
         .fetch_all(&mut *tx)
         .await
         .map_err(SchedError::store)?;
         let mut claims = Vec::with_capacity(rows.len());
+        let mut changes = Vec::with_capacity(rows.len());
         for raw in rows {
             // Decode per row so one invalid definition cannot block the whole queue.
             let id: String = raw.try_get("id").map_err(SchedError::store)?;
@@ -189,13 +227,13 @@ impl JobStore for MariaDbStore {
             let event = match decoded {
                 Ok((row, claim, event)) => {
                     claims.extend(claim);
-                    write_locked(&mut tx, &row).await?;
-                    event
+                    changes.push((row, event));
+                    continue;
                 }
                 Err(_) => {
                     sqlx::query(
                         "UPDATE schedlock_triggers SET state='DeadLetter',
-                        lease_id=NULL, locked_until=NULL, last_error='invalid stored trigger'
+                        lease_id=NULL, locked_until=NULL, lease_owner=NULL, last_error='invalid stored trigger'
                         WHERE id = ?",
                     )
                     .bind(&id)
@@ -213,12 +251,24 @@ impl JobStore for MariaDbStore {
             };
             log_event(&mut tx, &id, &event).await?;
         }
+        write_batch(&mut tx, &changes, Some(worker.name())).await?;
         tx.commit().await.map_err(SchedError::store)?;
         Ok(claims)
     }
 
     async fn update(&self, lease: Lease, update: Update) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
+        if matches!(update, Update::Renew(_)) {
+            // An uncommitted extension must not make an expired slot appear free.
+            sqlx::query(
+                "SELECT name FROM schedlock_queues WHERE max_active>0 AND name=
+                (SELECT queue_name FROM schedlock_triggers WHERE id=?) FOR UPDATE",
+            )
+            .bind(lease.id.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(SchedError::store)?;
+        }
         let row =
             sqlx::query_as::<_, Row>("SELECT * FROM schedlock_triggers WHERE id = ? FOR UPDATE")
                 .bind(lease.id.to_string())
@@ -232,6 +282,50 @@ impl JobStore for MariaDbStore {
         }
         write_locked(&mut tx, &record).await?;
         tx.commit().await.map_err(SchedError::store)
+    }
+    async fn complete_batch(&self, leases: &[Lease]) -> Result<Vec<Result<()>>> {
+        if leases.is_empty() {
+            return Ok(Vec::new());
+        }
+        if leases.len() > 512 {
+            return Err(SchedError::Invalid("batch exceeds 512 leases"));
+        }
+        let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
+        let mut select = sqlx::QueryBuilder::<sqlx::MySql>::new(
+            "SELECT * FROM schedlock_triggers WHERE id IN (",
+        );
+        let mut ids = select.separated(",");
+        for lease in leases {
+            ids.push_bind(lease.id.to_string());
+        }
+        select.push(") ORDER BY id FOR UPDATE");
+        let mut rows = std::collections::HashMap::new();
+        for row in select
+            .build_query_as::<Row>()
+            .persistent(false)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(SchedError::store)?
+        {
+            let row = Record::try_from(row)?;
+            rows.insert(row.trigger.id, row);
+        }
+        let at = now(&mut tx).await?;
+        let mut changes = Vec::new();
+        let results = leases
+            .iter()
+            .map(|lease| {
+                let row = rows.get_mut(&lease.id).ok_or(SchedError::LeaseLost)?;
+                let event = row
+                    .update_event(*lease, at, Update::Complete, self.jitter)?
+                    .ok_or(SchedError::LeaseLost)?;
+                changes.push((rows.remove(&lease.id).unwrap(), event));
+                Ok(())
+            })
+            .collect();
+        write_batch(&mut tx, &changes, None).await?;
+        tx.commit().await.map_err(SchedError::store)?;
+        Ok(results)
     }
 }
 
@@ -347,5 +441,155 @@ impl AdminStore for MariaDbStore {
 
     async fn prune_history(&self, before: Timestamp) -> Result<u64> {
         Ok(sqlx::query("DELETE FROM schedlock_history WHERE recorded_at < ? ORDER BY recorded_at, seq LIMIT 1000").bind(before).execute(&self.pool).await.map_err(SchedError::store)?.rows_affected())
+    }
+}
+
+// Only called for rows already held FOR UPDATE in this transaction.
+async fn write_batch(
+    conn: &mut MySqlConnection,
+    changes: &[(Record, Event)],
+    owner: Option<&str>,
+) -> Result<()> {
+    for batch in changes.chunks(512) {
+        let mut write=sqlx::QueryBuilder::<sqlx::MySql>::new(
+            "INSERT INTO schedlock_triggers
+             (id, definition, state, scheduled_at, available_at, resume_at, lease_id, locked_until, retries, last_error, lease_owner) ");
+        write.push_values(batch, |mut b, (r, _)| {
+            b.push_bind(r.trigger.id.to_string())
+                .push_bind(Json(&r.trigger))
+                .push_bind(r.state.as_str())
+                .push_bind(r.scheduled_at)
+                .push_bind(r.available_at)
+                .push_bind(r.resume_at)
+                .push_bind(r.lease_id.map(|id| id.to_string()))
+                .push_bind(r.locked_until)
+                .push_bind(r.retries as i32)
+                .push_bind(&r.last_error)
+                .push_bind(r.lease_id.and(owner));
+        });
+        write.push(
+            " ON DUPLICATE KEY UPDATE state=VALUES(state),
+            scheduled_at=VALUES(scheduled_at),
+            available_at=VALUES(available_at),
+            resume_at=VALUES(resume_at),
+            lease_id=VALUES(lease_id),
+            locked_until=VALUES(locked_until),
+            retries=VALUES(retries),
+            last_error=VALUES(last_error),
+            lease_owner=VALUES(lease_owner)",
+        );
+        write
+            .build()
+            .persistent(false)
+            .execute(&mut *conn)
+            .await
+            .map_err(SchedError::store)?;
+        let mut log = sqlx::QueryBuilder::<sqlx::MySql>::new(
+            "INSERT INTO schedlock_history (trigger_id, recorded_at, detail) ",
+        );
+        log.push_values(batch, |mut b, (r, event)| {
+            b.push_bind(r.trigger.id.to_string())
+                .push_bind(event.at)
+                .push_bind(Json(event));
+        });
+        log.build()
+            .persistent(false)
+            .execute(&mut *conn)
+            .await
+            .map_err(SchedError::store)?;
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl ClusterStore for MariaDbStore {
+    async fn declare_queue(&self, route: &Route, max_active: u32) -> Result<()> {
+        sqlx::query("INSERT INTO schedlock_queues(name,max_active) VALUES (?,?) ON DUPLICATE KEY UPDATE name=name")
+            .bind(route.queue()).bind(i64::from(max_active)).execute(&self.pool).await.map_err(SchedError::store)?;
+        let actual: i64 =
+            sqlx::query_scalar("SELECT max_active FROM schedlock_queues WHERE name=?")
+                .bind(route.queue())
+                .fetch_one(&self.pool)
+                .await
+                .map_err(SchedError::store)?;
+        if actual != i64::from(max_active) {
+            return Err(SchedError::Invalid("queue policy mismatch"));
+        }
+        Ok(())
+    }
+
+    async fn register_once(
+        &self,
+        key: &ScheduleKey,
+        route: &Route,
+        trigger: Trigger,
+    ) -> Result<Uuid> {
+        let r = Record::pending(trigger)?;
+        let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
+        sqlx::query("INSERT INTO schedlock_triggers
+             (id,definition,state,scheduled_at,available_at,queue_name,partition_id,min_revision,registration)
+             VALUES (?,?,'Pending',?,?,?,?,?,?) ON DUPLICATE KEY UPDATE id=id")
+            .bind(r.trigger.id.to_string()).bind(Json(&r.trigger)).bind(r.scheduled_at).bind(r.available_at)
+            .bind(route.queue()).bind(i32::from(route.partition())).bind(i32::from(route.revision()))
+            .bind(key.as_str()).execute(&mut *tx).await.map_err(insert_error)?;
+        let id: String =
+            sqlx::query_scalar("SELECT id FROM schedlock_triggers WHERE registration=?")
+                .bind(key.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(SchedError::store)?
+                .ok_or(SchedError::Duplicate)?;
+        tx.commit().await.map_err(SchedError::store)?;
+        Uuid::parse_str(&id).map_err(SchedError::store)
+    }
+
+    async fn insert_batch(&self, route: &Route, triggers: Vec<Trigger>) -> Result<()> {
+        let rows = triggers
+            .into_iter()
+            .map(Record::pending)
+            .collect::<Result<Vec<_>>>()?;
+        let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
+        for chunk in rows.chunks(512) {
+            let mut q = sqlx::QueryBuilder::<sqlx::MySql>::new(
+                "INSERT INTO schedlock_triggers (id,definition,state,scheduled_at,available_at,queue_name,partition_id,min_revision) ",
+            );
+            q.push_values(chunk, |mut b, r| {
+                b.push_bind(r.trigger.id.to_string())
+                    .push_bind(Json(&r.trigger))
+                    .push_bind("Pending")
+                    .push_bind(r.scheduled_at)
+                    .push_bind(r.available_at)
+                    .push_bind(route.queue())
+                    .push_bind(i32::from(route.partition()))
+                    .push_bind(i32::from(route.revision()));
+            });
+            q.build()
+                .persistent(false)
+                .execute(&mut *tx)
+                .await
+                .map_err(insert_error)?;
+        }
+        tx.commit().await.map_err(SchedError::store)
+    }
+
+    async fn owner(&self, id: Uuid) -> Result<Option<String>> {
+        sqlx::query_scalar(
+            "SELECT lease_owner FROM schedlock_triggers
+            WHERE id=? AND locked_until>UTC_TIMESTAMP(6) AND lease_owner IS NOT NULL",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(SchedError::store)
+    }
+}
+
+fn insert_error(e: sqlx::Error) -> SchedError {
+    if e.as_database_error()
+        .is_some_and(|e| e.is_unique_violation())
+    {
+        SchedError::Duplicate
+    } else {
+        SchedError::store(e)
     }
 }

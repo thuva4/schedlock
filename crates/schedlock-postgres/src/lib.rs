@@ -11,7 +11,9 @@ pub use sqlx;
 pub const SCHEMA: &str = concat!(
     include_str!("../migrations/0001_triggers.sql"),
     "\n",
-    include_str!("../migrations/0002_operations.sql")
+    include_str!("../migrations/0002_operations.sql"),
+    "\n",
+    include_str!("../migrations/0003_cluster.sql")
 );
 
 #[derive(Clone)]
@@ -103,7 +105,7 @@ async fn write_locked(conn: &mut PgConnection, row: &Record) -> Result<()> {
     let _: String = sqlx::query_scalar(
         "UPDATE schedlock_triggers SET
         state = $1, scheduled_at = $2, available_at = $3, resume_at = $4,
-        lease_id = $5, locked_until = $6, retries = $7, last_error = $8
+        lease_id = $5, locked_until = $6, retries = $7, last_error = $8, lease_owner = CASE WHEN $5::varchar IS NULL THEN NULL ELSE lease_owner END
         WHERE id = $9 RETURNING id",
     )
     .bind(row.state.as_str())
@@ -135,15 +137,7 @@ impl JobStore for PostgresStore {
         .bind(row.available_at)
         .execute(&self.pool)
         .await
-        .map_err(|e| {
-            if e.as_database_error()
-                .is_some_and(|e| e.is_unique_violation())
-            {
-                SchedError::Duplicate
-            } else {
-                SchedError::store(e)
-            }
-        })?;
+        .map_err(insert_error)?;
         Ok(())
     }
 
@@ -158,23 +152,60 @@ impl JobStore for PostgresStore {
     }
 
     async fn claim_due_triggers(&self, limit: u32, ttl: Duration) -> Result<Vec<Claim>> {
+        self.claim_for(&Worker::default(), limit, ttl).await
+    }
+
+    async fn claim_for(&self, worker: &Worker, limit: u32, ttl: Duration) -> Result<Vec<Claim>> {
+        let route = &worker.route;
         let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
+        // Limited queues serialize admissions and renewals. No queue mutex
+        // is needed for the immutable, unlimited default queue.
+        let cap = if route.queue() == "default" {
+            0
+        } else {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT max_active FROM schedlock_queues WHERE name=$1 FOR UPDATE",
+            )
+            .bind(route.queue())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(SchedError::store)?
+            .ok_or(SchedError::Invalid("unknown queue"))?
+        };
         let at = now(&mut tx).await?;
         validate_claim(at, ttl)?;
+        let limit = if cap == 0 {
+            limit
+        } else {
+            let active: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM schedlock_triggers WHERE queue_name=$1 AND locked_until>$2",
+            )
+            .bind(route.queue())
+            .bind(at)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(SchedError::store)?;
+            i64::from(limit).min((cap - active).max(0)) as u32
+        };
+        if limit == 0 {
+            tx.commit().await.map_err(SchedError::store)?;
+            return Ok(Vec::new());
+        }
         let rows = sqlx::query(
             "SELECT * FROM schedlock_triggers
-            WHERE control = 'Active' AND ((state IN ('Pending', 'Failed') AND available_at <= $1)
-               OR (state = 'Running' AND locked_until <= $2))
-            ORDER BY COALESCE(locked_until, available_at), id
-            LIMIT $3 FOR UPDATE SKIP LOCKED",
+            WHERE queue_name=$1 AND partition_id=$2 AND min_revision<=$3 AND due_at<=$4
+            ORDER BY due_at, id LIMIT $5 FOR UPDATE SKIP LOCKED",
         )
-        .bind(at)
+        .bind(route.queue())
+        .bind(i32::from(route.partition()))
+        .bind(i32::from(route.revision()))
         .bind(at)
         .bind(i64::from(limit))
         .fetch_all(&mut *tx)
         .await
         .map_err(SchedError::store)?;
         let mut claims = Vec::with_capacity(rows.len());
+        let mut changes = Vec::with_capacity(rows.len());
         for raw in rows {
             // Decode per row so one invalid definition cannot block the whole queue.
             let id: String = raw.try_get("id").map_err(SchedError::store)?;
@@ -189,13 +220,13 @@ impl JobStore for PostgresStore {
             let event = match decoded {
                 Ok((row, claim, event)) => {
                     claims.extend(claim);
-                    write_locked(&mut tx, &row).await?;
-                    event
+                    changes.push((row, event));
+                    continue;
                 }
                 Err(_) => {
                     sqlx::query(
                         "UPDATE schedlock_triggers SET state='DeadLetter',
-                        lease_id=NULL, locked_until=NULL, last_error='invalid stored trigger'
+                        lease_id=NULL, locked_until=NULL, lease_owner=NULL, last_error='invalid stored trigger'
                         WHERE id = $1",
                     )
                     .bind(&id)
@@ -213,12 +244,24 @@ impl JobStore for PostgresStore {
             };
             log_event(&mut tx, &id, &event).await?;
         }
+        write_batch(&mut tx, &changes, Some(worker.name())).await?;
         tx.commit().await.map_err(SchedError::store)?;
         Ok(claims)
     }
 
     async fn update(&self, lease: Lease, update: Update) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
+        if matches!(update, Update::Renew(_)) {
+            // An uncommitted extension must not make an expired slot appear free.
+            sqlx::query(
+                "SELECT name FROM schedlock_queues WHERE max_active>0 AND name=
+                (SELECT queue_name FROM schedlock_triggers WHERE id=$1) FOR UPDATE",
+            )
+            .bind(lease.id.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(SchedError::store)?;
+        }
         let row =
             sqlx::query_as::<_, Row>("SELECT * FROM schedlock_triggers WHERE id = $1 FOR UPDATE")
                 .bind(lease.id.to_string())
@@ -232,6 +275,50 @@ impl JobStore for PostgresStore {
         }
         write_locked(&mut tx, &record).await?;
         tx.commit().await.map_err(SchedError::store)
+    }
+    async fn complete_batch(&self, leases: &[Lease]) -> Result<Vec<Result<()>>> {
+        if leases.is_empty() {
+            return Ok(Vec::new());
+        }
+        if leases.len() > 512 {
+            return Err(SchedError::Invalid("batch exceeds 512 leases"));
+        }
+        let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
+        let mut select = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+            "SELECT * FROM schedlock_triggers WHERE id IN (",
+        );
+        let mut ids = select.separated(",");
+        for lease in leases {
+            ids.push_bind(lease.id.to_string());
+        }
+        select.push(") ORDER BY id FOR UPDATE");
+        let mut rows = std::collections::HashMap::new();
+        for row in select
+            .build_query_as::<Row>()
+            .persistent(false)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(SchedError::store)?
+        {
+            let row = Record::try_from(row)?;
+            rows.insert(row.trigger.id, row);
+        }
+        let at = now(&mut tx).await?;
+        let mut changes = Vec::new();
+        let results = leases
+            .iter()
+            .map(|lease| {
+                let row = rows.get_mut(&lease.id).ok_or(SchedError::LeaseLost)?;
+                let event = row
+                    .update_event(*lease, at, Update::Complete, self.jitter)?
+                    .ok_or(SchedError::LeaseLost)?;
+                changes.push((rows.remove(&lease.id).unwrap(), event));
+                Ok(())
+            })
+            .collect();
+        write_batch(&mut tx, &changes, None).await?;
+        tx.commit().await.map_err(SchedError::store)?;
+        Ok(results)
     }
 }
 
@@ -351,5 +438,155 @@ impl AdminStore for PostgresStore {
 
     async fn prune_history(&self, before: Timestamp) -> Result<u64> {
         Ok(sqlx::query("DELETE FROM schedlock_history WHERE seq IN (SELECT seq FROM schedlock_history WHERE recorded_at < $1 ORDER BY recorded_at, seq LIMIT 1000)").bind(before).execute(&self.pool).await.map_err(SchedError::store)?.rows_affected())
+    }
+}
+
+// Only called for rows already held FOR UPDATE in this transaction.
+async fn write_batch(
+    conn: &mut PgConnection,
+    changes: &[(Record, Event)],
+    owner: Option<&str>,
+) -> Result<()> {
+    for batch in changes.chunks(512) {
+        let mut write=sqlx::QueryBuilder::<sqlx::Postgres>::new(
+            "INSERT INTO schedlock_triggers
+             (id, definition, state, scheduled_at, available_at, resume_at, lease_id, locked_until, retries, last_error, lease_owner) ");
+        write.push_values(batch, |mut b, (r, _)| {
+            b.push_bind(r.trigger.id.to_string())
+                .push_bind(Json(&r.trigger))
+                .push_bind(r.state.as_str())
+                .push_bind(r.scheduled_at)
+                .push_bind(r.available_at)
+                .push_bind(r.resume_at)
+                .push_bind(r.lease_id.map(|id| id.to_string()))
+                .push_bind(r.locked_until)
+                .push_bind(r.retries as i32)
+                .push_bind(&r.last_error)
+                .push_bind(r.lease_id.and(owner));
+        });
+        write.push(
+            " ON CONFLICT (id) DO UPDATE SET state=excluded.state,
+            scheduled_at=excluded.scheduled_at,
+            available_at=excluded.available_at,
+            resume_at=excluded.resume_at,
+            lease_id=excluded.lease_id,
+            locked_until=excluded.locked_until,
+            retries=excluded.retries,
+            last_error=excluded.last_error,
+            lease_owner=excluded.lease_owner",
+        );
+        write
+            .build()
+            .persistent(false)
+            .execute(&mut *conn)
+            .await
+            .map_err(SchedError::store)?;
+        let mut log = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+            "INSERT INTO schedlock_history (trigger_id, recorded_at, detail) ",
+        );
+        log.push_values(batch, |mut b, (r, event)| {
+            b.push_bind(r.trigger.id.to_string())
+                .push_bind(event.at)
+                .push_bind(Json(event));
+        });
+        log.build()
+            .persistent(false)
+            .execute(&mut *conn)
+            .await
+            .map_err(SchedError::store)?;
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl ClusterStore for PostgresStore {
+    async fn declare_queue(&self, route: &Route, max_active: u32) -> Result<()> {
+        sqlx::query("INSERT INTO schedlock_queues(name,max_active) VALUES ($1,$2) ON CONFLICT (name) DO NOTHING")
+            .bind(route.queue()).bind(i64::from(max_active)).execute(&self.pool).await.map_err(SchedError::store)?;
+        let actual: i64 =
+            sqlx::query_scalar("SELECT max_active FROM schedlock_queues WHERE name=$1")
+                .bind(route.queue())
+                .fetch_one(&self.pool)
+                .await
+                .map_err(SchedError::store)?;
+        if actual != i64::from(max_active) {
+            return Err(SchedError::Invalid("queue policy mismatch"));
+        }
+        Ok(())
+    }
+
+    async fn register_once(
+        &self,
+        key: &ScheduleKey,
+        route: &Route,
+        trigger: Trigger,
+    ) -> Result<Uuid> {
+        let r = Record::pending(trigger)?;
+        let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
+        sqlx::query("INSERT INTO schedlock_triggers
+             (id,definition,state,scheduled_at,available_at,queue_name,partition_id,min_revision,registration)
+             VALUES ($1,$2,'Pending',$3,$4,$5,$6,$7,$8) ON CONFLICT (registration) DO NOTHING")
+            .bind(r.trigger.id.to_string()).bind(Json(&r.trigger)).bind(r.scheduled_at).bind(r.available_at)
+            .bind(route.queue()).bind(i32::from(route.partition())).bind(i32::from(route.revision()))
+            .bind(key.as_str()).execute(&mut *tx).await.map_err(insert_error)?;
+        let id: String =
+            sqlx::query_scalar("SELECT id FROM schedlock_triggers WHERE registration=$1")
+                .bind(key.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(SchedError::store)?
+                .ok_or(SchedError::Duplicate)?;
+        tx.commit().await.map_err(SchedError::store)?;
+        Uuid::parse_str(&id).map_err(SchedError::store)
+    }
+
+    async fn insert_batch(&self, route: &Route, triggers: Vec<Trigger>) -> Result<()> {
+        let rows = triggers
+            .into_iter()
+            .map(Record::pending)
+            .collect::<Result<Vec<_>>>()?;
+        let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
+        for chunk in rows.chunks(512) {
+            let mut q = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+                "INSERT INTO schedlock_triggers (id,definition,state,scheduled_at,available_at,queue_name,partition_id,min_revision) ",
+            );
+            q.push_values(chunk, |mut b, r| {
+                b.push_bind(r.trigger.id.to_string())
+                    .push_bind(Json(&r.trigger))
+                    .push_bind("Pending")
+                    .push_bind(r.scheduled_at)
+                    .push_bind(r.available_at)
+                    .push_bind(route.queue())
+                    .push_bind(i32::from(route.partition()))
+                    .push_bind(i32::from(route.revision()));
+            });
+            q.build()
+                .persistent(false)
+                .execute(&mut *tx)
+                .await
+                .map_err(insert_error)?;
+        }
+        tx.commit().await.map_err(SchedError::store)
+    }
+
+    async fn owner(&self, id: Uuid) -> Result<Option<String>> {
+        sqlx::query_scalar(
+            "SELECT lease_owner FROM schedlock_triggers
+            WHERE id=$1 AND locked_until>clock_timestamp() AND lease_owner IS NOT NULL",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(SchedError::store)
+    }
+}
+
+fn insert_error(e: sqlx::Error) -> SchedError {
+    if e.as_database_error()
+        .is_some_and(|e| e.is_unique_violation())
+    {
+        SchedError::Duplicate
+    } else {
+        SchedError::store(e)
     }
 }

@@ -166,7 +166,9 @@ async fn worker(url: String, number: i32) {
             heartbeat_interval: Duration::from_secs(1),
         },
     )
-    .unwrap();
+    .unwrap()
+    .with_completion_batching()
+    .with_worker(Worker::new(&format!("worker-{number}"), Route::default()).unwrap());
     let stop = CancellationToken::new();
     let eof = stop.clone();
     std::thread::spawn(move || {
