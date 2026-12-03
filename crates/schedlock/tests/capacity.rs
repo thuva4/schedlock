@@ -17,6 +17,10 @@ use tokio::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 
+#[cfg(unix)]
+#[path = "capacity/pods.rs"]
+mod pods;
+
 const REPLICAS: i32 = 4;
 const PAYLOAD_BYTES: usize = 1024;
 const TICK: Duration = Duration::from_millis(100);
@@ -56,7 +60,7 @@ impl Database {
         .expect("database did not start")
     }
 
-    fn store(&self) -> Arc<dyn AdminStore> {
+    fn store(&self) -> Arc<dyn ClusterStore> {
         match self {
             Self::Pg(pool) => Arc::new(PostgresStore::new(pool.clone())),
             Self::Maria(pool) => Arc::new(MariaDbStore::new(pool.clone())),
@@ -351,6 +355,10 @@ async fn phase(db: &Database, rate: usize, seconds: usize) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Docker and a dedicated runner"]
 async fn capacity() {
+    #[cfg(unix)]
+    if let Ok(action) = env::var("POD_ACTION") {
+        return pods::run(&action).await;
+    }
     if let Ok(url) = env::var("SCHEDLOCK_CHILD_URL") {
         return worker(
             url,
