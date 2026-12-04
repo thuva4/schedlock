@@ -22,6 +22,9 @@ struct Inner {
     timeouts: AtomicU64,
     lost: AtomicU64,
     errors: AtomicU64,
+    renew_errors: AtomicU64,
+    write_errors: AtomicU64,
+    health: crate::Health,
     durations: [AtomicU64; 9],
     micros: AtomicU64,
 }
@@ -38,6 +41,9 @@ impl Drop for Active {
 }
 
 impl Metrics {
+    pub(crate) fn health(&self) -> crate::Health {
+        self.0.health.clone()
+    }
     pub(crate) fn start(&self) -> Active {
         self.0.claims.fetch_add(1, Relaxed);
         self.0.active.fetch_add(1, Relaxed);
@@ -52,7 +58,16 @@ impl Metrics {
             self.0.poll_errors.fetch_add(1, Relaxed);
         }
     }
+    pub(crate) fn renew_error(&self) {
+        self.0.renew_errors.fetch_add(1, Relaxed);
+        self.store_error();
+    }
+    pub(crate) fn write_error(&self) {
+        self.0.write_errors.fetch_add(1, Relaxed);
+        self.store_error();
+    }
     pub(crate) fn store_error(&self) {
+        self.0.health.unavailable();
         self.0.errors.fetch_add(1, Relaxed);
     }
     pub(crate) fn lost(&self) {
@@ -80,6 +95,8 @@ impl Metrics {
         let mut out = String::new();
         for (name, kind, counter) in [
             ("polls_total", "counter", &m.polls),
+            ("renew_errors_total", "counter", &m.renew_errors),
+            ("write_errors_total", "counter", &m.write_errors),
             ("poll_errors_total", "counter", &m.poll_errors),
             ("poll_microseconds_total", "counter", &m.poll_micros),
             ("claims_total", "counter", &m.claims),

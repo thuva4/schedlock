@@ -627,3 +627,141 @@ pub async fn routing(store: Arc<dyn ClusterStore>) {
     }
     assert_eq!(remaining, 7);
 }
+
+/// Verify transactional handoff and publication after a failed enqueue.
+/// # Panics
+/// Panics on a lost event, partial handoff or duplicate delivery.
+pub async fn outbox(store: Arc<dyn OutboxStore>) {
+    let source = Route::new("source", 0, 1).unwrap();
+    let target = Route::new("outbox", 0, 1).unwrap();
+    store.declare_queue(&source, 0).await.unwrap();
+    let producer = Worker::new("dispatcher", source.clone()).unwrap();
+    let publisher = Worker::new("publisher", target.clone()).unwrap();
+    let payload = Trigger::once("publish", Utc::now() - Duration::from_secs(1)).payload("hello");
+    let id = payload.id;
+    store.insert_batch(&source, vec![payload]).await.unwrap();
+    let lease = store
+        .claim_for(&producer, 1, Duration::from_secs(30))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .lease;
+    assert!(store.dispatch(lease, &target).await.is_err());
+    assert_eq!(store.get(id).await.unwrap().unwrap().state, State::Running);
+    store.declare_queue(&target, 0).await.unwrap();
+    let message = store.dispatch(lease, &target).await.unwrap();
+    assert!(matches!(
+        store.dispatch(lease, &target).await,
+        Err(SchedError::LeaseLost)
+    ));
+    assert_eq!(
+        store.get(id).await.unwrap().unwrap().state,
+        State::Completed
+    );
+    let second = Trigger::once("publish", Utc::now() - Duration::from_secs(1)).payload("world");
+    let second_id = second.id;
+    store.insert_batch(&source, vec![second]).await.unwrap();
+    let scheduler = Scheduler::dispatcher(store.clone(), Config::default(), target)
+        .unwrap()
+        .with_worker(producer);
+    let stop = CancellationToken::new();
+    let runner = tokio::spawn(scheduler.run(stop.clone()));
+    timeout(Duration::from_secs(10), async {
+        while store.get(second_id).await.unwrap().unwrap().state != State::Completed {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.cancel();
+    runner.await.unwrap().unwrap();
+    let deliveries = store
+        .claim_for(&publisher, 10, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(deliveries.len(), 2);
+    let mut seen = HashSet::new();
+    for claim in deliveries {
+        let original = if claim.job.id == message {
+            id
+        } else {
+            second_id
+        };
+        assert_eq!(claim.job.payload["trigger_id"], original.to_string());
+        assert_eq!(
+            claim.job.payload["payload"],
+            if original == id { "hello" } else { "world" }
+        );
+        assert!(seen.insert(original));
+        store.complete_trigger(claim.lease).await.unwrap();
+    }
+}
+
+/// Check typed errors through a real scheduler and the backend's durable history.
+/// # Panics
+/// Panics on a permanent retry, missing transient retry or timeout.
+pub async fn handler_errors(store: Arc<dyn ClusterStore>) {
+    let route = Route::new("typed", 0, 1).unwrap();
+    store.declare_queue(&route, 0).await.unwrap();
+    let policy = RetryPolicy::exponential(Duration::from_millis(10), Duration::from_secs(1))
+        .with_max_retries(3);
+    let bad = Trigger::once("invalid", Utc::now()).with_retry(policy.clone());
+    let retry = Trigger::once("retry", Utc::now()).with_retry(policy);
+    let (bad_id, good_id) = (bad.id, retry.id);
+    store.insert_batch(&route, vec![bad, retry]).await.unwrap();
+    let mut scheduler = Scheduler::builder(store.clone())
+        .concurrency(2)
+        .build()
+        .unwrap()
+        .with_worker(Worker::new("typed-worker", route).unwrap());
+    scheduler.register_with_context("invalid", |_| async {
+        Err(JobError::Permanent("invalid input".into()))
+    });
+    scheduler.register_with_context("retry", |ctx| async move {
+        if ctx.job.retries == 0 {
+            Err(std::io::Error::other("unavailable"))?;
+        }
+        Ok(())
+    });
+    let stop = CancellationToken::new();
+    let runner = tokio::spawn(scheduler.run(stop.clone()));
+    timeout(Duration::from_secs(15), async {
+        while store.get(bad_id).await.unwrap().unwrap().state != State::DeadLetter
+            || store.get(good_id).await.unwrap().unwrap().state != State::Completed
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.cancel();
+    runner.await.unwrap().unwrap();
+    let row = store.get(bad_id).await.unwrap().unwrap();
+    assert_eq!(row.retries, 0);
+    assert_eq!(row.last_error.as_deref(), Some("invalid input"));
+    for (id, expected) in [
+        (bad_id, vec![EventKind::Claimed, EventKind::DeadLetter]),
+        (
+            good_id,
+            vec![
+                EventKind::Claimed,
+                EventKind::Retry,
+                EventKind::Claimed,
+                EventKind::Succeeded,
+            ],
+        ),
+    ] {
+        assert_eq!(
+            store
+                .history(id, 0, 10)
+                .await
+                .unwrap()
+                .iter()
+                .map(|h| h.event.kind)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    store.administer(bad_id, Command::Discard).await.unwrap();
+}

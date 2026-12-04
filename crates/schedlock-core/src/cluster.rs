@@ -1,6 +1,10 @@
 //! Coordination uses the store's transactions. Every replica can claim work.
 use crate::*;
 use async_trait::async_trait;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
 
 fn check_name(value: &str) -> Result<()> {
     if (1..=96).contains(&value.len())
@@ -143,10 +147,6 @@ pub trait ClusterStore: AdminStore {
     async fn owner(&self, id: Uuid) -> Result<Option<String>>;
 }
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU8, Ordering},
-};
 /// Lifecycle of one scheduler. A database outage affects readiness only.
 #[derive(Clone, Default)]
 pub struct Health(Arc<AtomicU8>);
@@ -161,7 +161,37 @@ impl Health {
     pub(crate) fn set_ready(&self, ready: bool) {
         self.0.store(if ready { 2 } else { 1 }, Ordering::Release);
     }
+    pub(crate) fn unavailable(&self) {
+        // A cancelled worker may observe a store error after the scheduler exits.
+        let _ = self
+            .0
+            .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Acquire);
+    }
+
     pub(crate) fn stopped(&self) {
         self.0.store(0, Ordering::Release);
+    }
+}
+
+/// Optional durable handoff to a separate executor or broker publisher.
+#[async_trait]
+pub trait OutboxStore: ClusterStore {
+    /// Advance the leased source and enqueue one independent delivery in the
+    /// same transaction. The returned ID is stable across publication retries.
+    /// # Errors
+    /// Rejects stale leases, missing destination queues and failed transactions.
+    async fn dispatch(&self, lease: Lease, destination: &Route) -> Result<Uuid>;
+}
+
+impl Record {
+    /// Build the single occurrence for an outbox, retaining the source occurrence
+    /// key and retry policy. Call before advancing the source.
+    #[doc(hidden)]
+    pub fn delivery(&self) -> Trigger {
+        let mut message = Trigger::once(self.trigger.handler.clone(), self.scheduled_at).payload(
+            serde_json::json!({"trigger_id":self.trigger.id,"payload":self.trigger.payload}),
+        );
+        message.retry = self.trigger.retry.clone();
+        message
     }
 }

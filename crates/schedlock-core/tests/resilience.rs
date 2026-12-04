@@ -80,11 +80,13 @@ async fn outage_hung_poll_and_uncertain_commit() {
         store.insert(t).await.unwrap();
         let mut scheduler = runner(store.clone());
         let metrics = scheduler.metrics();
+        let health = scheduler.health();
         let stop = CancellationToken::new();
         let done = stop.clone();
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
         scheduler.register("work", move |_| {
+            assert!(health.is_ready());
             counter.fetch_add(1, SeqCst);
             done.cancel();
             async { Ok(()) }
@@ -96,6 +98,16 @@ async fn outage_hung_poll_and_uncertain_commit() {
             result.unwrap();
         }
         assert_eq!(store.writes.load(SeqCst), 2);
+        assert!(
+            metrics
+                .prometheus()
+                .contains("schedlock_poll_errors_total 3\n")
+        );
+        assert!(
+            metrics
+                .prometheus()
+                .contains("schedlock_write_errors_total 1\n")
+        );
         assert_eq!(calls.load(SeqCst), 1);
         assert_eq!(
             store.get(id).await.unwrap().unwrap().state,
@@ -235,6 +247,8 @@ fn retry_jitter_is_bounded_and_optional() {
 #[cfg(feature = "conformance")]
 #[tokio::test]
 async fn shared_queue_contract() {
+    conformance::handler_errors(Arc::new(MemoryStore::default())).await;
+    conformance::outbox(Arc::new(MemoryStore::default())).await;
     conformance::routing(Arc::new(MemoryStore::default())).await;
 }
 
@@ -280,4 +294,126 @@ async fn readiness_and_draining() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn cooperative_handlers_observe_shutdown_and_lease_revocation() {
+    for revoke in [false, true] {
+        let store = Arc::new(MemoryStore::default());
+        let trigger = Trigger::once("wait", Utc::now());
+        let id = trigger.id;
+        store.insert(trigger).await.unwrap();
+        let mut scheduler = Scheduler::new(
+            store.clone(),
+            Config {
+                heartbeat_interval: Duration::from_millis(20),
+                lease_duration: SECOND,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let started = CancellationToken::new();
+        let observed = CancellationToken::new();
+        let (ready, signal) = (started.clone(), observed.clone());
+        scheduler.register_with_context("wait", move |ctx| {
+            let (ready, signal) = (ready.clone(), signal.clone());
+            async move {
+                assert_eq!(ctx.job.id, id);
+                ready.cancel();
+                ctx.cancellation.cancelled().await;
+                signal.cancel();
+                Ok(())
+            }
+        });
+        let stop = CancellationToken::new();
+        let run = tokio::spawn(scheduler.run(stop.clone()));
+        timeout(SECOND, started.cancelled()).await.unwrap();
+        if revoke {
+            store.administer(id, Command::Cancel).await.unwrap();
+        } else {
+            stop.cancel();
+        }
+        timeout(SECOND, observed.cancelled()).await.unwrap();
+        stop.cancel();
+        let outcome = timeout(SECOND, run).await.unwrap().unwrap();
+        if revoke {
+            assert!(matches!(outcome, Err(SchedError::LeaseLost)));
+        } else {
+            outcome.unwrap();
+        }
+        let history = store.history(id, 0, 5).await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(
+            history[1].event.kind,
+            if revoke {
+                EventKind::Cancelled
+            } else {
+                EventKind::Succeeded
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn slow_interval_handler_preserves_alignment_and_rechecks_grace() {
+    for policy in [
+        MisfirePolicy::SkipMissed,
+        MisfirePolicy::FireOnceNow,
+        MisfirePolicy::CatchUpAll,
+    ] {
+        let base = Timestamp::from_timestamp(1_800_000_000, 0).unwrap();
+        let seconds = Arc::new(AtomicUsize::new(0));
+        let clock = seconds.clone();
+        let store = MemoryStore::with_clock(move || base + SECOND * clock.load(SeqCst) as u32);
+        let trigger = Trigger::interval("slow", base, SECOND * 60)
+            .with_grace(SECOND * 5)
+            .with_misfire(policy);
+        let id = trigger.id;
+        store.insert(trigger).await.unwrap();
+        let first = store
+            .claim_due_triggers(1, SECOND * 300)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        seconds.store(90, SeqCst);
+        assert!(
+            store
+                .claim_due_triggers(1, SECOND * 300)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        store.complete_trigger(first.lease).await.unwrap();
+        let mut next = store.claim_due_triggers(1, SECOND * 300).await.unwrap();
+        if policy == MisfirePolicy::SkipMissed {
+            assert!(next.is_empty());
+            assert_eq!(
+                store.get(id).await.unwrap().unwrap().scheduled_at,
+                base + SECOND * 120
+            );
+        } else {
+            let second = next.pop().unwrap();
+            assert_eq!(second.job.scheduled_at, base + SECOND * 60);
+            seconds.store(180, SeqCst);
+            store.complete_trigger(second.lease).await.unwrap();
+            let third = store
+                .claim_due_triggers(1, SECOND * 300)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(third.job.scheduled_at, base + SECOND * 120);
+            store.complete_trigger(third.lease).await.unwrap();
+            assert_eq!(
+                store.get(id).await.unwrap().unwrap().scheduled_at,
+                base + SECOND
+                    * if policy == MisfirePolicy::CatchUpAll {
+                        180
+                    } else {
+                        240
+                    }
+            );
+        }
+    }
 }

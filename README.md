@@ -9,6 +9,25 @@ The [security review](SECURITY.md) covers dependency findings and access control
 
 ## Run a job
 
+```rust
+use schedlock::*;
+use std::sync::Arc;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let mut scheduler = Scheduler::builder(store.clone()).build()?;
+    let stop = CancellationToken::new();
+    let done = stop.clone();
+    scheduler.register("hello", move |job| {
+        let done = done.clone();
+        async move { println!("{}", job.id); done.cancel(); Ok(()) }
+    });
+    store.insert(Trigger::once("hello", Utc::now())).await?;
+    scheduler.run(stop).await
+}
+```
+
 With stable Rust installed, run the [one-shot example](crates/schedlock/examples/once.rs).
 
 ```sh
@@ -47,13 +66,31 @@ The built-in migrator uses SQLx's migration history table. If the application
 already manages migrations, apply the [PostgreSQL migrations](crates/schedlock-postgres/migrations)
 or [MariaDB migrations](crates/schedlock-mariadb/migrations) in numerical
 order through that system and omit `migrate()`. Both backends export `SCHEMA`
-for a fresh database. A deployment with 0001 already applied needs only 0002.
+for a fresh database. Apply all missing migrations through 0003.
 
-Register the same handlers on all replicas. Insert each logical trigger once.
-Constructors generate random IDs. If several replicas provision the same
-schedule, assign a common, stable UUID to `trigger.id` and handle
-`SchedError::Duplicate`. Inspect state, retries and the last failure with
-`store.get(id)`. Completed and dead-letter rows remain available for inspection.
+## Run multiple pods
+
+Run an active scheduler in each pod. **No scheduler leader election is required.**
+All pods use the same writable database endpoint. Each claim locks due rows,
+skips rows another pod has locked and commits a renewable lease. If a pod
+stops renewing, another compatible pod can claim the occurrence after expiry.
+
+See the [replica example](crates/schedlock/examples/replica.rs) and
+[rollout procedure](docs/OPERATIONS.md#run-multiple-pods). Use `register_once`
+with the same namespace, job and trigger names on every replica. The first
+registration wins. A restart cannot reset a completed or paused schedule.
+Use `store.get(id)` to inspect the stored definition and `store.owner(id)`
+to identify the current worker.
+
+Each scheduler consumes one queue partition. Use `declare_queue` to cap active
+leases across all partitions of a named queue. The default route is queue
+`default`, partition 0, revision 1, with no cluster cap. A worker handles jobs
+up to its declared revision. During an upgrade, older workers leave newer
+jobs pending until an eligible worker is available.
+
+For separate execution or broker publishing, use the
+[transactional outbox](docs/OPERATIONS.md#optional-transactional-outbox).
+You supply the publisher handler and broker client.
 
 ## Define a schedule
 
@@ -63,14 +100,11 @@ advance from their original schedule even when handlers take time to run.
 
 ```rust
 let now = Utc::now();
-let mut tick = Trigger::interval("refresh", now, Duration::from_secs(60));
-tick.misfire = MisfirePolicy::SkipMissed;
-tick.grace = Duration::from_secs(5);
-tick.retry = RetryPolicy {
-    max_retries: 3,
-    base: Duration::from_secs(1),
-    cap: Duration::from_secs(30),
-};
+let tick = Trigger::interval("refresh", now, Duration::from_secs(60))
+    .with_misfire(MisfirePolicy::SkipMissed)
+    .with_grace(Duration::from_secs(5))
+    .with_retry(RetryPolicy::exponential(Duration::from_secs(1), Duration::from_secs(30))
+        .with_max_retries(3));
 store.insert(tick).await?;
 store.insert(Trigger::cron("report", "0 9 * * MON-FRI", now)).await?;
 store.insert(Trigger::cron("audit", "30 0 9 ? * MON 2027", now)).await?;
@@ -90,7 +124,31 @@ determines how a new occurrence handles missed ticks.
 | `SkipMissed` | Advance to the next future tick. A skipped one-shot completes. |
 | `CatchUpAll` | Run every missed tick in order, one per claim. |
 
-Handlers return `Result<(), String>` from the standard library. Handler errors,
+For a 60-second interval, a handler finishing after 90 seconds leaves the
+60-second tick 30 seconds late. The next claim checks grace. With five seconds
+of grace, `SkipMissed` waits for second 120. Both other policies run the late
+tick immediately. If the next run also takes 90 seconds, at second 180
+`FireOnceNow` runs one late tick and resumes at second 240. `CatchUpAll`
+keeps the tick at second 180 pending and can accumulate an unbounded backlog.
+A single trigger never runs overlapping valid leases.
+
+Use `register_with_context` for cancellation and typed failures.
+
+```rust
+scheduler.register_with_context("parse", |ctx| async move {
+    let Some(text) = ctx.job.payload.as_str() else {
+        return Err(JobError::Permanent("expected text".into()));
+    };
+    let _ = text.parse::<u64>()
+        .map_err(|_| JobError::Permanent("invalid number".into()))?;
+    Ok(())
+});
+```
+
+Permanent errors go directly to `DeadLetter`. Ordinary Rust errors propagated
+with `?` become `JobError::Transient`. Their display text is stored. Map
+sensitive diagnostics to safe messages first. The existing `register` method
+treats a returned error string as transient. Transient errors,
 timeouts, panics and missing registrations use the retry policy. The backoff
 ceiling doubles from `base` up to `cap`. Built-in stores choose a uniform delay
 from half the ceiling to the full ceiling. Use `.with_retry_jitter(Jitter::None)`
@@ -100,10 +158,18 @@ the trigger to `DeadLetter` and stops further occurrences.
 ## Delivery and recovery
 
 A row lock protects each claim. The transaction ends before the handler starts.
-Each replica polls every 250 ms by default, runs up to eight handlers, and
+Each replica backs off to a 250 ms idle ceiling by default, runs up to eight handlers, and
 renews 30-second leases every 10 seconds. Workers must present the current
 lease token before renewal or completion. Another replica can reclaim an
 expired lease. Keep handlers asynchronous so the runtime can renew leases.
+
+A transient renewal error triggers retries within the existing lease. A
+confirmed loss or local expiry cancels `ctx.cancellation`. The runtime gives
+the handler up to 10 ms to observe cancellation, ignores its result and aborts
+any remaining task. On shutdown, the same token signals the handler to drain.
+A handler that returns success during shutdown still needs a valid lease.
+The token also signals the end of an attempt. Pass a clone to child tasks.
+Blocking calls and external effects can outlive cancellation.
 
 **Recovery provides at-least-once delivery.** A worker can crash after an
 external effect and before it records completion. Deduplicate effects using
@@ -128,8 +194,11 @@ cargo run -p schedlock --example operations
 
 ## API compatibility
 
-The supported application interface is the `schedlock` facade. The 0.1 series
-preserves existing public struct literals and required `JobStore` methods.
+The supported application interface is the `schedlock` facade. Before the first 0.1.0
+release, `Trigger`, `RetryPolicy` and `Update` became non-exhaustive. Migrate
+struct literals to constructors and builders. Custom stores must handle
+`Update::Permanent` and allow for future variants. The required `JobStore`
+methods retain their signatures.
 `AdminStore` is a separate extension for stores that support operations.
 New control and event enums are non-exhaustive. Include a wildcard arm in
 downstream matches. Keep database migrations in sequence. CI checks public
@@ -151,5 +220,7 @@ isolated databases. CI runs the same suite on PostgreSQL 14 and 16 and
 MariaDB 10.6 and 11.4. It checks 100 distinct executions across ten schedulers,
 upgrades the original schema, isolates a corrupt row, and tests recovery,
 administration, retries and graceful shutdown. Separate CI jobs run database
-failover drills, dependency checks and performance benchmarks. See the
+failover drills, dependency checks and performance benchmarks. The Kubernetes
+tests roll three pods, reduce the deployment to two pods and require at
+least 500 completed jobs/s. They report whether the two pods reach 1,000/s. See the
 [verification procedures](docs/OPERATIONS.md#verify-a-deployment).

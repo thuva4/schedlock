@@ -163,14 +163,22 @@ impl JobStore for PostgresStore {
         let cap = if route.queue() == "default" {
             0
         } else {
-            sqlx::query_scalar::<_, i64>(
-                "SELECT max_active FROM schedlock_queues WHERE name=$1 FOR UPDATE",
+            let declared = sqlx::query_scalar::<_, i64>(
+                "SELECT max_active FROM schedlock_queues WHERE name=$1",
             )
             .bind(route.queue())
             .fetch_optional(&mut *tx)
             .await
             .map_err(SchedError::store)?
-            .ok_or(SchedError::Invalid("unknown queue"))?
+            .ok_or(SchedError::Invalid("unknown queue"))?;
+            if declared > 0 {
+                sqlx::query("SELECT name FROM schedlock_queues WHERE name=$1 FOR UPDATE")
+                    .bind(route.queue())
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(SchedError::store)?;
+            }
+            declared
         };
         let at = now(&mut tx).await?;
         validate_claim(at, ttl)?;
@@ -276,6 +284,7 @@ impl JobStore for PostgresStore {
         write_locked(&mut tx, &record).await?;
         tx.commit().await.map_err(SchedError::store)
     }
+
     async fn complete_batch(&self, leases: &[Lease]) -> Result<Vec<Result<()>>> {
         if leases.is_empty() {
             return Ok(Vec::new());
@@ -546,26 +555,7 @@ impl ClusterStore for PostgresStore {
             .map(Record::pending)
             .collect::<Result<Vec<_>>>()?;
         let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
-        for chunk in rows.chunks(512) {
-            let mut q = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-                "INSERT INTO schedlock_triggers (id,definition,state,scheduled_at,available_at,queue_name,partition_id,min_revision) ",
-            );
-            q.push_values(chunk, |mut b, r| {
-                b.push_bind(r.trigger.id.to_string())
-                    .push_bind(Json(&r.trigger))
-                    .push_bind("Pending")
-                    .push_bind(r.scheduled_at)
-                    .push_bind(r.available_at)
-                    .push_bind(route.queue())
-                    .push_bind(i32::from(route.partition()))
-                    .push_bind(i32::from(route.revision()));
-            });
-            q.build()
-                .persistent(false)
-                .execute(&mut *tx)
-                .await
-                .map_err(insert_error)?;
-        }
+        insert_rows(&mut tx, route, &rows).await?;
         tx.commit().await.map_err(SchedError::store)
     }
 
@@ -588,5 +578,56 @@ fn insert_error(e: sqlx::Error) -> SchedError {
         SchedError::Duplicate
     } else {
         SchedError::store(e)
+    }
+}
+
+async fn insert_rows(conn: &mut PgConnection, route: &Route, rows: &[Record]) -> Result<()> {
+    for chunk in rows.chunks(512) {
+        let mut q = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+            "INSERT INTO schedlock_triggers (id,definition,state,scheduled_at,available_at,queue_name,partition_id,min_revision) ",
+        );
+        q.push_values(chunk, |mut b, r| {
+            b.push_bind(r.trigger.id.to_string())
+                .push_bind(Json(&r.trigger))
+                .push_bind("Pending")
+                .push_bind(r.scheduled_at)
+                .push_bind(r.available_at)
+                .push_bind(route.queue())
+                .push_bind(i32::from(route.partition()))
+                .push_bind(i32::from(route.revision()));
+        });
+        q.build()
+            .persistent(false)
+            .execute(&mut *conn)
+            .await
+            .map_err(insert_error)?;
+    }
+
+    Ok(())
+}
+
+#[async_trait]
+impl OutboxStore for PostgresStore {
+    async fn dispatch(&self, lease: Lease, destination: &Route) -> Result<Uuid> {
+        let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
+        let key = lease.id.to_string();
+        let source =
+            sqlx::query_as::<_, Row>("SELECT * FROM schedlock_triggers WHERE id=$1 FOR UPDATE")
+                .bind(&key)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(SchedError::store)?
+                .ok_or(SchedError::LeaseLost)?;
+        let mut source = Record::try_from(source)?;
+        let delivery = Record::pending(source.delivery())?;
+        let id = delivery.trigger.id;
+        let event = source
+            .update_event(lease, now(&mut tx).await?, Update::Complete, self.jitter)?
+            .ok_or(SchedError::LeaseLost)?;
+        insert_rows(&mut tx, destination, &[delivery]).await?;
+        write_locked(&mut tx, &source).await?;
+        log_event(&mut tx, &key, &event).await?;
+        tx.commit().await.map_err(SchedError::store)?;
+        Ok(id)
     }
 }

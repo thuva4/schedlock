@@ -87,6 +87,13 @@ drive rollout
 k set env deployment/workers REVISION=2
 k rollout status deployment/workers --timeout=150s
 drive verify
+drive interrupt | tee "$build/interruption"
+victim=$(sed -n 's/^victim=//p' "$build/interruption")
+occurrence=$(sed -n 's/^occurrence=//p' "$build/interruption")
+[[ $victim == workers-* && -n $occurrence ]]
+k delete pod "$victim" --grace-period=1 --timeout=60s
+k rollout status deployment/workers --timeout=90s
+k exec driver -- env POD_ACTION=recover "OCCURRENCE=$occurrence" /runner --ignored --exact capacity --nocapture
 k scale deployment/workers --replicas=2
 k rollout status deployment/workers --timeout=90s
 k get pods -o wide

@@ -78,10 +78,12 @@ pub struct Claim {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Update {
     Renew(Duration),
     Complete,
     Fail(String),
+    Permanent(String),
 }
 
 impl Record {
@@ -172,15 +174,16 @@ impl Record {
         {
             return Err(SchedError::LeaseLost);
         }
+        let permanent = matches!(update, Update::Permanent(_));
         match update {
             Update::Renew(ttl) => {
                 self.locked_until = self.locked_until.max(Some(add(now, ttl)?));
                 return Ok(());
             }
             Update::Complete => self.advance(self.resume_at),
-            Update::Fail(error) => {
+            Update::Fail(error) | Update::Permanent(error) => {
                 let policy = &self.trigger.retry;
-                if self.retries < policy.max_retries {
+                if !permanent && self.retries < policy.max_retries {
                     self.available_at = add(now, policy.delay(self.retries))?;
                     self.retries += 1;
                     self.state = State::Failed;
@@ -550,5 +553,33 @@ impl MemoryData {
             self.rows.insert(row.trigger.id, (row, Control::Active));
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl OutboxStore for MemoryStore {
+    async fn dispatch(&self, lease: Lease, destination: &Route) -> Result<Uuid> {
+        let mut data = self.data.lock().await;
+        let mut row = data
+            .rows
+            .get(&lease.id)
+            .ok_or(SchedError::LeaseLost)?
+            .0
+            .clone();
+        let delivery = Record::pending(row.delivery())?;
+        let id = delivery.trigger.id;
+        let event = row
+            .update_event(
+                lease,
+                truncate((self.clock)()),
+                Update::Complete,
+                self.jitter,
+            )?
+            .ok_or(SchedError::LeaseLost)?;
+        data.insert_rows(destination, vec![delivery])?;
+        data.rows.get_mut(&lease.id).unwrap().0 = row;
+        data.owners.remove(&lease.id);
+        data.log(lease.id, event);
+        Ok(id)
     }
 }

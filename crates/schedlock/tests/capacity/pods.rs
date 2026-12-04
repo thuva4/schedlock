@@ -69,6 +69,22 @@ async fn replica(db: Database) {
         let db = ledger.clone();
         async move { db.effect(&job, number).await }
     });
+    let ledger = db.clone();
+    main.register("interrupt", move |job| {
+        let db = ledger.clone();
+        async move {
+            db.effect(&job, number).await?;
+            if db
+                .count("SELECT COUNT(*) FROM effects WHERE attempts=2")
+                .await
+                == 0
+            {
+                // Hold the first delivery until kubelet kills this container.
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+    });
     for scheduler in [&mut main, &mut limited] {
         let (store, pod, db) = (store.clone(), pod.clone(), db.clone());
         scheduler.register("slow", move |job| {
@@ -186,35 +202,76 @@ async fn verify_rollout(db: &Database) {
     println!("All original pods drained on SIGTERM. All 102 effects unique, no reclaimed leases.");
 }
 
+async fn interrupt(db: &Database) {
+    let store = db.store();
+    let trigger = Trigger::once("interrupt", Utc::now()).payload("x".repeat(PAYLOAD_BYTES));
+    let id = trigger.id;
+    store.insert(trigger).await.unwrap();
+    db.wait_count("SELECT COUNT(*) FROM effects", 103).await;
+    let pod = store.owner(id).await.unwrap().unwrap();
+    println!("victim={pod}");
+    println!("occurrence={id}");
+}
+
+async fn recover(db: &Database) {
+    let id = Uuid::parse_str(&env::var("OCCURRENCE").unwrap()).unwrap();
+    db.wait_count(
+        "SELECT COUNT(*) FROM schedlock_triggers WHERE state='Completed'",
+        103,
+    )
+    .await;
+    let events = db.store().history(id, 0, 10).await.unwrap();
+    assert_eq!(
+        events.iter().map(|e| e.event.kind).collect::<Vec<_>>(),
+        [
+            EventKind::Claimed,
+            EventKind::Reclaimed,
+            EventKind::Succeeded
+        ]
+    );
+    assert_eq!(
+        db.count(&format!(
+            "SELECT COUNT(*) FROM effects WHERE id='{id}' AND attempts=2"
+        ))
+        .await,
+        1
+    );
+    assert!(db.store().owner(id).await.unwrap().is_none());
+    println!("Pod loss: recovered {id}, two deliveries, one effect, one success");
+}
+
 async fn load(db: &Database) {
     db.wait_count(
         "SELECT COUNT(*) FROM replicas WHERE revision=2 AND drained=1",
         1,
     )
     .await;
+    measure(db, 500, 30).await;
+    // Allow measured throughput to exceed the stretch goal.
+    measure(db, 1200, 60).await;
+}
+
+async fn measure(db: &Database, offered: usize, seconds: usize) {
     let store = db.store();
-    // Offer more than the stretch rate to allow measured throughput >= 1,000/s.
-    const RATE: usize = 1200;
-    const SECONDS: usize = 60;
-    const TOTAL: usize = RATE * SECONDS;
-    const BATCH: usize = 60;
+    let total = offered * seconds;
+    let batch_size = offered / 20;
     let before = db.completed().await;
     let clock = Utc::now().timestamp_micros();
     let start = Instant::now();
     let mut expected = HashMap::new();
     let snapshot = db.clone();
     let cutoff = tokio::spawn(async move {
-        sleep_until(start + Duration::from_secs(SECONDS as u64)).await;
+        sleep_until(start + Duration::from_secs(seconds as u64)).await;
         (
             snapshot.completed().await - before,
             start.elapsed().as_secs_f64(),
         )
     });
-    for offset in (0..TOTAL).step_by(BATCH) {
-        let due = Duration::from_micros((offset * 1_000_000 / RATE) as u64);
+    for offset in (0..total).step_by(batch_size) {
+        let due = Duration::from_micros((offset * 1_000_000 / offered) as u64);
         sleep_until(start + due).await;
         let at = clock + due.as_micros() as i64;
-        let jobs = (0..BATCH)
+        let jobs = (0..batch_size)
             .map(|_| {
                 let t = trigger(Timestamp::from_timestamp_micros(at).unwrap());
                 expected.insert(t.id.to_string(), at);
@@ -226,7 +283,7 @@ async fn load(db: &Database) {
     let (count, elapsed) = cutoff.await.unwrap();
     db.wait_count(
         "SELECT COUNT(*) FROM schedlock_triggers WHERE state='Completed'",
-        before + TOTAL as i64,
+        before + total as i64,
     )
     .await;
     let total_time = start.elapsed().as_secs_f64();
@@ -243,13 +300,15 @@ async fn load(db: &Database) {
     assert!(expected.is_empty());
     delays.sort_unstable();
     let rate = count as f64 / elapsed;
-    let effective = TOTAL as f64 / total_time;
+    let effective = total as f64 / total_time;
     println!(
-        "Kubernetes: 2 of 3 pods, {RATE}/s offered for {SECONDS}s, {count} completed at {elapsed:.2}s ({rate:.1}/s), {TOTAL} unique effects, {effective:.1}/s including drain, p99 start delay {:.1}ms, stretch goal met={}",
-        delays[TOTAL * 99 / 100 - 1] as f64 / 1000.,
+        "Kubernetes: 2 of 3 pods, {offered}/s offered for {seconds}s, {count} completed at {elapsed:.2}s ({rate:.1}/s), {total} unique effects, {effective:.1}/s including drain, p99 start delay {:.1}ms, stretch goal met={}",
+        delays[total * 99 / 100 - 1] as f64 / 1000.,
         rate.min(effective) >= 1000.
     );
-    assert!(rate.min(effective) >= 500., "throughput below 500/s");
+    if offered > 500 {
+        assert!(rate.min(effective) >= 500., "throughput below 500/s");
+    }
 }
 
 pub(super) async fn run(action: &str) {
@@ -263,6 +322,8 @@ pub(super) async fn run(action: &str) {
         "worker" => replica(db).await,
         "rollout" => rollout(&db).await,
         "verify" => verify_rollout(&db).await,
+        "interrupt" => interrupt(&db).await,
+        "recover" => recover(&db).await,
         "load" => load(&db).await,
         _ => panic!("unknown pod action"),
     }
