@@ -12,7 +12,6 @@ The [security review](SECURITY.md) covers dependency findings and access control
 ```rust
 use schedlock::*;
 use std::sync::Arc;
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let store = Arc::new(MemoryStore::default());
@@ -66,7 +65,7 @@ The built-in migrator uses SQLx's migration history table. If the application
 already manages migrations, apply the [PostgreSQL migrations](crates/schedlock-postgres/migrations)
 or [MariaDB migrations](crates/schedlock-mariadb/migrations) in numerical
 order through that system and omit `migrate()`. Both backends export `SCHEMA`
-for a fresh database. Apply all missing migrations through 0003.
+for a fresh database. Apply all missing migrations through 0004.
 
 ## Run multiple pods
 
@@ -186,6 +185,10 @@ through the application’s OpenTelemetry tracer provider.
 
 All three stores implement `AdminStore`. Pause or reschedule waiting work,
 cancel a live lease, and review history before replaying a dead letter.
+Call `purge_completed_before(cutoff)` in bounded batches to remove completed
+one-off jobs. This preserves registration keys, dead letters and history.
+Use `prune_history` separately. See [retention](docs/OPERATIONS.md#retention).
+
 Run the [administration example](crates/schedlock/examples/operations.rs).
 
 ```sh

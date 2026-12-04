@@ -17,6 +17,7 @@ struct Faults {
     polls: AtomicUsize,
     writes: AtomicUsize,
     ambiguous: bool,
+    fail_first_renewal: bool,
 }
 
 fn offline() -> SchedError {
@@ -39,6 +40,12 @@ impl JobStore for Faults {
         }
     }
     async fn update(&self, lease: Lease, update: Update) -> Result<()> {
+        if self.fail_first_renewal {
+            if matches!(update, Update::Renew(_)) && self.writes.fetch_add(1, SeqCst) == 0 {
+                return Err(offline());
+            }
+            return self.data.update(lease, update).await;
+        }
         if self.writes.fetch_add(1, SeqCst) == 0 {
             if self.ambiguous {
                 self.data.update(lease, update).await?;
@@ -248,6 +255,9 @@ fn retry_jitter_is_bounded_and_optional() {
 #[tokio::test]
 async fn shared_queue_contract() {
     conformance::handler_errors(Arc::new(MemoryStore::default())).await;
+    let shared = Arc::new(MemoryStore::default());
+    conformance::retention(shared.clone()).await;
+    conformance::administration(shared).await;
     conformance::outbox(Arc::new(MemoryStore::default())).await;
     conformance::routing(Arc::new(MemoryStore::default())).await;
 }
@@ -416,4 +426,54 @@ async fn slow_interval_handler_preserves_alignment_and_rechecks_grace() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn temporary_renewal_error_preserves_the_handler() {
+    let store = Arc::new(Faults {
+        fail_first_renewal: true,
+        polls: AtomicUsize::new(3),
+        ..Faults::default()
+    });
+    let trigger = Trigger::once("slow", Utc::now());
+    let id = trigger.id;
+    store.insert(trigger).await.unwrap();
+    let stop = CancellationToken::new();
+    let mut scheduler = Scheduler::builder(store.clone())
+        .config(Config {
+            concurrency: 1,
+            heartbeat_interval: Duration::from_millis(20),
+            lease_duration: SECOND,
+            ..Config::default()
+        })
+        .build()
+        .unwrap();
+    let health = scheduler.health();
+    let (calls, done) = (store.clone(), stop.clone());
+    scheduler.register_with_context("slow", move |ctx| {
+        let (calls, done, health) = (calls.clone(), done.clone(), health.clone());
+        async move {
+            while calls.writes.load(SeqCst) < 2 {
+                sleep(Duration::from_millis(5)).await;
+            }
+            assert!(!ctx.cancellation.is_cancelled());
+            assert!(health.is_live() && !health.is_ready());
+            done.cancel();
+            Ok(())
+        }
+    });
+    let metrics = scheduler.metrics();
+    timeout(SECOND * 3, scheduler.run(stop))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        metrics
+            .prometheus()
+            .contains("schedlock_renew_errors_total 1\n")
+    );
+    assert_eq!(
+        store.get(id).await.unwrap().unwrap().state,
+        State::Completed
+    );
 }

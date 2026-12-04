@@ -269,10 +269,14 @@ struct MemoryData {
     registrations: HashMap<String, Uuid>,
     routes: HashMap<Uuid, Route>,
     owners: HashMap<Uuid, String>,
+    completed: HashMap<Uuid, Timestamp>,
 }
 
 impl MemoryData {
     fn log(&mut self, id: Uuid, event: Event) {
+        if self.rows[&id].0.state == State::Completed {
+            self.completed.insert(id, event.at);
+        }
         self.sequence += 1;
         self.events.insert(self.sequence, (id, event));
     }
@@ -464,6 +468,26 @@ impl AdminStore for MemoryStore {
                 event: event.clone(),
             })
             .collect())
+    }
+
+    async fn purge_completed_before(&self, before: Timestamp) -> Result<u64> {
+        let mut data = self.data.lock().await;
+        let protected: std::collections::HashSet<_> =
+            data.registrations.values().copied().collect();
+        let mut expired: Vec<_> = data
+            .completed
+            .iter()
+            .filter_map(|(&id, &at)| (at < before && !protected.contains(&id)).then_some((at, id)))
+            .collect();
+        expired.sort_unstable();
+        expired.truncate(1000);
+        for (_, id) in &expired {
+            data.rows.remove(id);
+            data.routes.remove(id);
+            data.completed.remove(id);
+            data.owners.remove(id);
+        }
+        Ok(expired.len() as u64)
     }
 
     async fn prune_history(&self, before: Timestamp) -> Result<u64> {

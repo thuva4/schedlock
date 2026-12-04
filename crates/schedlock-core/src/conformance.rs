@@ -402,13 +402,17 @@ pub async fn administration(store: Arc<dyn AdminStore>) {
             State::Completed
         );
     }
-    assert!(
-        store
-            .prune_history(Utc::now() + chrono::Duration::hours(1))
-            .await
-            .unwrap()
-            >= 9
-    );
+    let cutoff = Utc::now() + chrono::Duration::hours(1);
+    let mut removed = 0;
+    loop {
+        let batch = store.prune_history(cutoff).await.unwrap();
+        assert!(batch <= 1000);
+        if batch == 0 {
+            break;
+        }
+        removed += batch;
+    }
+    assert!(removed >= 9);
     assert!(store.history(id, 0, 100).await.unwrap().is_empty());
 }
 
@@ -764,4 +768,77 @@ pub async fn handler_errors(store: Arc<dyn ClusterStore>) {
         );
     }
     store.administer(bad_id, Command::Discard).await.unwrap();
+}
+
+/// Verify retention on an isolated database, including a batch over the purge limit.
+/// # Panics
+/// Panics on premature deletion, lost history or an unbounded purge.
+pub async fn retention(store: Arc<dyn ClusterStore>) {
+    let cutoff = Utc::now() + chrono::Duration::hours(1);
+    while store.purge_completed_before(cutoff).await.unwrap() > 0 {}
+    let route = Route::new("retention", 0, 1).unwrap();
+    store.declare_queue(&route, 0).await.unwrap();
+    let worker = Worker::new("retention-worker", route.clone()).unwrap();
+    let ttl = Duration::from_secs(60);
+    let old = Utc::now() - chrono::Duration::days(30);
+    let trigger = || Trigger::once("expire", old);
+    let key = ScheduleKey::new("ci", "retain", "singleton").unwrap();
+    let fixed = store.register_once(&key, &route, trigger()).await.unwrap();
+    let registered = store
+        .claim_for(&worker, 1, ttl)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    store.complete_trigger(registered.lease).await.unwrap();
+    let items: Vec<_> = (0..1003).map(|_| trigger()).collect();
+    store.insert_batch(&route, items).await.unwrap();
+    let mut claims = store.claim_for(&worker, 512, ttl).await.unwrap();
+    let leased = claims.pop().unwrap().lease;
+    let dead = claims.pop().unwrap().lease;
+    store.fail_trigger(dead, "bad".into()).await.unwrap();
+    let sample = claims[0].job.id;
+    for _ in 0..2 {
+        let leases: Vec<_> = claims.iter().map(|c| c.lease).collect();
+        assert!(
+            store
+                .complete_batch(&leases)
+                .await
+                .unwrap()
+                .iter()
+                .all(Result::is_ok)
+        );
+        claims = store.claim_for(&worker, 512, ttl).await.unwrap();
+    }
+    assert!(claims.is_empty());
+    assert_eq!(
+        store
+            .purge_completed_before(old + chrono::Duration::days(1))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(store.purge_completed_before(cutoff).await.unwrap(), 1000);
+    assert_eq!(store.purge_completed_before(cutoff).await.unwrap(), 1);
+    assert!(store.get(sample).await.unwrap().is_none());
+    assert_eq!(store.history(sample, 0, 10).await.unwrap().len(), 2);
+    assert_eq!(
+        store.get(leased.id).await.unwrap().unwrap().state,
+        State::Running
+    );
+    assert_eq!(
+        store.get(dead.id).await.unwrap().unwrap().state,
+        State::DeadLetter
+    );
+    assert_eq!(
+        store.register_once(&key, &route, trigger()).await.unwrap(),
+        fixed
+    );
+    assert_eq!(
+        store.get(fixed).await.unwrap().unwrap().state,
+        State::Completed
+    );
+    store.administer(dead.id, Command::Discard).await.unwrap();
+    store.administer(leased.id, Command::Cancel).await.unwrap();
+    assert_eq!(store.purge_completed_before(cutoff).await.unwrap(), 2);
 }
