@@ -18,7 +18,12 @@ Keep the same UUID and scheduled instant across retries and recovery.
    Migration 0003 adds queue policies, a unique schedule key, owner and routing
    columns, and an indexed, generated due time. Existing triggers use the default
    route and have no registration key. Keep using their IDs. A new key creates
-   a separate schedule. Budget time, disk space and locks for the table rewrite.
+   a separate schedule. Migration 0004 adds an indexed completion timestamp.
+   Existing completed rows begin their retention period at migration time.
+   Budget time, disk space and locks for the table rewrite. Apply 0004 before
+   starting this build. If 0003 workers remain active during the migration,
+   backfill any completed rows with a null timestamp after those workers drain.
+   Use the current database time in UTC.
 5. Confirm that all existing IDs, states, payloads and due times remain intact.
    Run a canary one-shot and verify a Claimed event followed by Succeeded.
 6. Start the remaining replicas. Use a runtime role with SELECT, INSERT and
@@ -167,6 +172,22 @@ stored successor. For a recurring dead letter created before migration 0002,
 the scheduler reconstructs a missing successor at replay. CatchUpAll uses
 the next original tick. Other policies resume after the replay time. For quarantined data, reconstruct a validated replacement and
 discard the damaged row. Never bulk replay without checking downstream effects.
+
+## Retention
+
+Schedule `purge_completed_before(cutoff)` on a maintenance connection with
+DELETE access to `schedlock_triggers`. Each call deletes up to 1,000 rows
+completed strictly before the UTC cutoff. Repeat in bounded maintenance
+windows. Keep enough capacity to remove rows as fast as they accumulate.
+PostgreSQL skips locked candidates. Check again after concurrent work settles.
+
+The retention index uses completion time. The separate claim index restricts
+polling to due rows in one partition. Completed rows have no due time. Retain
+the registration key and its row to prevent a restarted pod from recreating
+a finished schedule. Use independent inserts for high-volume one-shot work.
+Never reuse purged IDs. Purging preserves history and unresolved dead letters.
+Review dead letters before replay or discard. Discard makes an unregistered
+row eligible for normal retention.
 
 History excludes heartbeat renewals, payloads and handler error text. Run
 `prune_history(cutoff)` with an approved UTC retention cutoff. Each call

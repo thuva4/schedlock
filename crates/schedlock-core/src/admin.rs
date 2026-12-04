@@ -116,6 +116,13 @@ pub trait AdminStore: JobStore {
     /// # Errors
     /// Returns an error for unreadable events or store failures.
     async fn history(&self, id: Uuid, after: i64, limit: u32) -> Result<Vec<HistoryEntry>>;
+    /// Delete at most 1,000 unregistered completed rows older than the cutoff.
+    /// Preserve registration keys, active work, dead letters and history.
+    /// # Errors
+    /// Returns an error for unsupported backends or failed deletion.
+    async fn purge_completed_before(&self, _before: Timestamp) -> Result<u64> {
+        Err(SchedError::Invalid("completed retention unsupported"))
+    }
     /// Delete up to 1,000 events older than the cutoff. Never deletes triggers.
     ///
     /// # Errors

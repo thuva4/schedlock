@@ -13,7 +13,9 @@ pub const SCHEMA: &str = concat!(
     "\n",
     include_str!("../migrations/0002_operations.sql"),
     "\n",
-    include_str!("../migrations/0003_cluster.sql")
+    include_str!("../migrations/0003_cluster.sql"),
+    "\n",
+    include_str!("../migrations/0004_retention.sql")
 );
 
 #[derive(Clone)]
@@ -105,7 +107,8 @@ async fn write_locked(conn: &mut MySqlConnection, row: &Record) -> Result<()> {
     sqlx::query(
         "UPDATE schedlock_triggers SET
         state = ?, scheduled_at = ?, available_at = ?, resume_at = ?,
-        lease_id = ?, locked_until = ?, retries = ?, last_error = ?, lease_owner = IF(lease_id IS NULL,NULL,lease_owner)
+        lease_id = ?, locked_until = ?, retries = ?, last_error = ?, lease_owner = IF(? IS NULL,NULL,lease_owner),
+        completed_at = IF(?,UTC_TIMESTAMP(6),NULL)
         WHERE id = ?",
     )
     .bind(row.state.as_str())
@@ -116,6 +119,8 @@ async fn write_locked(conn: &mut MySqlConnection, row: &Record) -> Result<()> {
     .bind(row.locked_until)
     .bind(row.retries as i32)
     .bind(&row.last_error)
+    .bind(row.lease_id.map(|id|id.to_string()))
+    .bind(row.state==State::Completed)
     .bind(row.trigger.id.to_string())
     .execute(conn)
     .await
@@ -372,7 +377,7 @@ impl AdminStore for MariaDbStore {
             }
             sqlx::query(
                 "UPDATE schedlock_triggers SET state='Completed', control='Cancelled',
-                    resume_at=NULL WHERE id = ?",
+                    completed_at=UTC_TIMESTAMP(6), resume_at=NULL WHERE id = ?",
             )
             .bind(&key)
             .execute(&mut *tx)
@@ -448,6 +453,19 @@ impl AdminStore for MariaDbStore {
             .collect())
     }
 
+    async fn purge_completed_before(&self, before: Timestamp) -> Result<u64> {
+        Ok(sqlx::query(
+            "DELETE FROM schedlock_triggers
+            WHERE state='Completed' AND registration IS NULL AND completed_at < ?
+            ORDER BY completed_at, id LIMIT 1000",
+        )
+        .bind(before)
+        .execute(&self.pool)
+        .await
+        .map_err(SchedError::store)?
+        .rows_affected())
+    }
+
     async fn prune_history(&self, before: Timestamp) -> Result<u64> {
         Ok(sqlx::query("DELETE FROM schedlock_history WHERE recorded_at < ? ORDER BY recorded_at, seq LIMIT 1000").bind(before).execute(&self.pool).await.map_err(SchedError::store)?.rows_affected())
     }
@@ -485,7 +503,8 @@ async fn write_batch(
             locked_until=VALUES(locked_until),
             retries=VALUES(retries),
             last_error=VALUES(last_error),
-            lease_owner=VALUES(lease_owner)",
+            lease_owner=VALUES(lease_owner),
+            completed_at=IF(VALUES(state)='Completed',UTC_TIMESTAMP(6),NULL)",
         );
         write
             .build()
