@@ -61,12 +61,10 @@ fn misfire_boundaries_and_alignment() {
 
 #[test]
 fn exponential_backoff_and_frozen_successor() {
-    let mut trigger = Trigger::interval("retry", at(0), TTL);
-    trigger.retry = RetryPolicy {
-        max_retries: 4,
-        base: Duration::from_secs(2),
-        cap: Duration::from_secs(5),
-    };
+    let trigger = Trigger::interval("retry", at(0), TTL).with_retry(
+        RetryPolicy::exponential(Duration::from_secs(2), Duration::from_secs(5))
+            .with_max_retries(4),
+    );
     let mut row = Record::pending(trigger).unwrap();
     let mut now = 25;
     for delay in [2, 4, 5, 5] {

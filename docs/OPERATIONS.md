@@ -8,25 +8,29 @@ Keep the same UUID and scheduled instant across retries and recovery.
 
 1. Back up the scheduler tables and the SQLx migration history. Verify that the
    backup can be restored to an isolated database.
-2. Stop all earlier replicas and allow their handlers to drain. Old claim queries
-   do not check pause status. Do not run mixed versions during this upgrade.
+2. For a first upgrade from schema 0001 or 0002, drain and stop legacy workers.
+   They can ignore queue, revision or pause restrictions. Start rolling application
+   upgrades only after all workers understand migration 0003.
 3. Apply the schema with a migration account. For a dedicated SQLx migration
    history, run `store.migrate().await?`. For an existing application migration
    system, apply the database-specific SQL files in order. Use one method only.
-4. For an existing 0001 schema, apply only `0002_operations.sql`. It adds
-   `control` with default `Active`, a history table and indexes. It does not
-   rewrite job definitions. Existing triggers have no retrospective history.
-   Check the database lock budget before running DDL on a large table.
+4. Apply missing migrations in order. Migration 0002 adds controls and history.
+   Migration 0003 adds queue policies, a unique schedule key, owner and routing
+   columns, and an indexed, generated due time. Existing triggers use the default
+   route and have no registration key. Keep using their IDs. A new key creates
+   a separate schedule. Budget time, disk space and locks for the table rewrite.
 5. Confirm that all existing IDs, states, payloads and due times remain intact.
    Run a canary one-shot and verify a Claimed event followed by Succeeded.
 6. Start the remaining replicas. Use a runtime role with SELECT, INSERT and
    UPDATE on the trigger table, plus SELECT and INSERT on the history table.
-   Grant PostgreSQL sequence USAGE for history inserts. Give retention jobs
+   Grant SELECT on `schedlock_queues` and the UPDATE privilege needed for
+   locking reads. Queue provisioning also needs INSERT. Grant PostgreSQL
+   sequence USAGE for history inserts. Give retention jobs
    DELETE on history separately. Restrict administration in the application.
 
 SQLx checks migration checksums. Never edit applied migrations. MariaDB can
 commit DDL independently. After a partial migration, stop workers and compare
-the actual schema with both migration files before restoring or completing the
+the actual schema with all migration files before restoring or completing the
 upgrade. Do not clear a dirty migration marker without verifying the schema.
 
 **Rollback.** Stop new replicas first. Export the control and history records.
@@ -35,12 +39,76 @@ an isolated database, reconcile work completed since backup and verify pending
 jobs before redirecting traffic. Preserve the original database for investigation.
 Never assume that restoring scheduler state rolls back external effects.
 
+## Run multiple pods
+
+1. Use a single fenced database writer. The database service handles promotion.
+   All scheduler pods claim work concurrently. No pod has a leadership role.
+2. Follow the [replica example](../crates/schedlock/examples/replica.rs).
+   Inject `POD_UID` from `metadata.uid` through the Kubernetes downward API.
+   Configure `Worker::new` with this identity. The owner field is diagnostic.
+   Only the current lease token can renew or complete the occurrence.
+3. Declare a named queue once or repeat the same declaration at startup.
+   Set its maximum active leases to zero for unlimited access. A conflicting
+   declaration fails. To change policy, provision a new queue and drain the old
+   queue. Use `Config::concurrency` to limit each scheduler separately.
+4. Assign each job to a stable partition. Run at least two compatible consumers
+   per partition in separate failure domains. Each scheduler consumes one
+   partition. Limited queues serialize admission across all partitions. A cap
+   bounds live leases. A stale process can still perform external work after
+   losing its lease, so deduplicate each effect.
+5. Use `ScheduleKey::new(namespace, job, trigger)` for shared schedules.
+   The names are case-sensitive. The first valid registration owns the key,
+   including its route and definition. Repeated calls return its ID. Check the
+   stored definition for configuration drift and use explicit administration
+   to reschedule. Use `insert_batch` for independent, uniquely identified jobs.
+6. Before calling `run`, clone `scheduler.health()` and serve its state through
+   the application probes. Liveness covers polling, backoff and drain. Readiness
+   requires a successful poll and clears on a store failure or drain. A full
+   worker pool can remain ready. Track saturation with the active gauge.
+7. Start a rolling update with compatible readers first. Revision 2 workers
+   must also handle revision 1. Start submitting revision 2 jobs only when a
+   compatible pool is ready. For rollback, stop producing revision 2 work and
+   drain it before removing the last compatible worker. For incompatible
+   handlers, use separate queues.
+8. On Unix, use `run_until_sigterm()` or wire the service's own shutdown signal
+   to the cancellation token. Set the termination grace period above the longest
+   execution timeout plus the claim and final-write budgets. Allow for an extra
+   pod during rolling updates when sizing the shared connection budget.
+
+For short jobs, enable `with_completion_batching()`. A scheduler groups up
+to 128 successful writes per transaction and validates every lease under lock.
+Failures and renewals use individual writes. A failed transaction can cause
+several retries. Use a lease duration comfortably above the store timeout.
+The scheduler polls immediately after receiving work, then doubles its idle
+delay with jitter up to the configured ceiling.
+
+## Optional transactional outbox
+
+By default, workers execute handlers directly. To separate scheduling from
+publication, declare a destination queue and create a dispatcher with
+`Scheduler::dispatcher(store, config, destination)?.with_worker(source_worker)`.
+Use different queues for the source and destination. Only dispatchers should
+consume the source. Do not configure forwarding cycles.
+
+A dispatcher advances the leased schedule and inserts a one-shot delivery in
+one transaction. Source success means the handoff committed. It gives no
+guarantee about delivery downstream. The destination inherits the handler,
+scheduled time and retry policy. The new payload contains `trigger_id` and
+`payload`. Keep destination capacity separate from the dispatch limit.
+
+Run a normal scheduler on the destination. Register a handler that executes
+the work or submits it through your broker client and awaits acknowledgement.
+Use the delivery job ID as the publication key. A lost acknowledgement can
+cause another publication. Consumers must deduplicate effects. Inspect
+destination history and dead letters for publication failures. Broker setup,
+acknowledgement semantics and consumer tests depend on the application.
+
 ## Set operating limits
 
 | Setting | Default | Operational effect |
 | --- | --- | --- |
 | `Config::concurrency` | 8 | Maximum workers per scheduler |
-| `Config::poll_interval` | 250 ms | Normal interval between claim batches |
+| `Config::poll_interval` | 250 ms | Maximum idle polling interval |
 | `Config::lease_duration` | 30 s | A stale owner loses the right to write at expiry |
 | `Config::heartbeat_interval` | 10 s | Renew while a handler runs |
 | `Resilience::execution_timeout` | 300 s | Drop an overdue cooperative future and apply its retry policy |
@@ -62,8 +130,8 @@ successful commit. Check history before taking action.
 To shut down, cancel the replica's token and await `run`. The scheduler drains
 work already acquired, including a batch in progress. Allow time for handler
 timeouts and final writes. The first worker error is returned after draining.
-Monitor metrics during execution. Repeated poll failures do not terminate the
-scheduler. Blocking code or detached child tasks require host-level controls.
+Monitor metrics during execution. A store outage triggers backoff. Invalid
+queue configuration stops the scheduler after draining. Blocking code or detached child tasks require host-level controls.
 
 ## Manage jobs
 
@@ -112,6 +180,10 @@ with `Content-Type: text/plain; version=0.0.4` from an authenticated monitoring
 route. Use a distinct scrape target per scheduler. Counters reset on restart.
 The histogram measures attempt time including final writes. Failures include
 timeouts and lease losses. Do not add those counters to the failure total.
+Use `schedlock_poll_errors_total`, `schedlock_renew_errors_total` and
+`schedlock_write_errors_total` to distinguish failed operations. Divide
+`rate(schedlock_poll_microseconds_total[5m])` by `rate(schedlock_polls_total[5m])`
+for mean claim latency in microseconds, including pool and lock waits.
 
 | Signal | First response |
 | --- | --- |
@@ -209,7 +281,7 @@ participation and final states. The cutoff count is sampled from the database.
 The summary reports the observation delay, acknowledgements received by the
 deadline, elapsed drain time and due-to-handler p50, p95 and p99.
 
-A green result means the workload completed correctly within the test timeout.
+A green process capacity test verifies correctness within the timeout.
 Check the capacity job summaries separately for throughput. If submissions
 fall behind, inspect pool wait times and insert latency. If acknowledgements
 keep up but completions lag, inspect the oldest due time, database locks,
@@ -218,3 +290,30 @@ growing. Verify the target on deployment hardware with realistic payloads,
 network latency, replication and downstream work. Test again with one worker
 unavailable. Define an acceptable p99 delay and burst recovery time before
 using these measurements to size a deployment.
+
+## Kubernetes capacity gate
+
+The Kubernetes matrix uses a disposable single-node kind cluster for each
+database. Each cluster runs a database, a driver and three active workers.
+Each worker runs a default scheduler and a second scheduler for a limited queue.
+The test checks registration, ownership, a two-lease limit and revision gating,
+then rolls the worker deployment from revision 1 to 2. Both revisions use the
+same binary with different declared capabilities. The test checks SIGTERM drain
+records, completed work, effects and history. It then deletes the pod holding
+a deliberately blocked handler after its effect commits. The next delivery
+must reuse the same effect key and record one success. The test then scales
+the restored deployment to two workers.
+
+The driver first measures start delay at 500 jobs/s for 30 seconds. It then
+offers 1,200 jobs/s for 60 seconds. Each phase submits batches every 50 ms. Each job has
+a 1 KiB payload and writes a durable effect. CI checks all 87,000 occurrence
+keys, attempts, completion states and participation by both remaining workers.
+In the higher-load phase, both the rate at cutoff and the rate including drain must
+reach 500/s. The job summary reports p99 start delay and whether both rates
+reach 1,000/s. Use a fresh kind cluster with Docker, kubectl, jq and Rust
+to repeat the test. Supply the name of that disposable cluster as the second
+argument to `bash scripts/multipod.sh postgres CLUSTER` or substitute `mariadb`.
+
+A single-node test cannot establish availability across nodes or zones.
+Repeat it on deployment hardware with real handlers, network latency, database
+replication and your own p99, failure recovery and backlog limits.

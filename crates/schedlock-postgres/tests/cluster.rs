@@ -88,6 +88,8 @@ async fn cluster() {
         replay.job.scheduled_at + Duration::from_secs(3600)
     );
     store.administer(replay_id, Command::Cancel).await.unwrap();
+    conformance::handler_errors(store.clone()).await;
+    conformance::outbox(store.clone()).await;
     conformance::routing(store.clone()).await;
     conformance::administration(store.clone()).await;
     conformance::clustered_claims(store.clone()).await;

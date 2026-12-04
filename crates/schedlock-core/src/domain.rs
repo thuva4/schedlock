@@ -44,6 +44,7 @@ pub enum MisfirePolicy {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RetryPolicy {
     /// Extra attempts after the initial invocation.
     pub max_retries: u32,
@@ -62,6 +63,21 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
+    /// Set backoff bounds. Use `with_max_retries` to enable retries.
+    pub fn exponential(base: Duration, cap: Duration) -> Self {
+        Self {
+            base,
+            cap,
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn with_max_retries(mut self, count: u32) -> Self {
+        self.max_retries = count;
+        self
+    }
+
     pub(crate) fn delay(&self, retries: u32) -> Duration {
         let multiplier = 1u128.checked_shl(retries).unwrap_or(u128::MAX);
         Duration::from_micros(
@@ -167,6 +183,7 @@ impl Schedule {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Trigger {
     pub id: Uuid,
     pub handler: String,
@@ -216,6 +233,30 @@ impl Trigger {
                 after,
             },
         )
+    }
+
+    #[must_use]
+    pub fn with_id(mut self, id: Uuid) -> Self {
+        self.id = id;
+        self
+    }
+
+    #[must_use]
+    pub fn with_misfire(mut self, policy: MisfirePolicy) -> Self {
+        self.misfire = policy;
+        self
+    }
+
+    #[must_use]
+    pub fn with_grace(mut self, grace: Duration) -> Self {
+        self.grace = grace;
+        self
+    }
+
+    #[must_use]
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 
     #[must_use]

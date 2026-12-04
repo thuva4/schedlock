@@ -11,9 +11,34 @@ use tokio::{
 };
 use tracing::{Instrument, error, info_span, warn};
 
-type HandlerResult = std::result::Result<(), String>;
+/// A handler can stop retrying a permanently invalid occurrence.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum JobError {
+    Transient(String),
+    Permanent(String),
+}
+
+/// Convert ordinary errors with `?`. Map invalid input explicitly to Permanent.
+/// Persist only diagnostic messages that are safe to store.
+impl<E: std::error::Error> From<E> for JobError {
+    fn from(error: E) -> Self {
+        Self::Transient(error.to_string())
+    }
+}
+
+pub type JobResult = std::result::Result<(), JobError>;
+
+/// The child token is cancelled on shutdown or when this attempt ends.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct JobContext {
+    pub job: Job,
+    pub cancellation: CancellationToken,
+}
+
 type Handler =
-    Arc<dyn Fn(Job) -> Pin<Box<dyn Future<Output = HandlerResult> + Send>> + Send + Sync>;
+    Arc<dyn Fn(JobContext) -> Pin<Box<dyn Future<Output = JobResult> + Send>> + Send + Sync>;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -52,6 +77,31 @@ impl Default for Resilience {
     }
 }
 
+/// Build a scheduler with validated timing and capacity.
+#[must_use]
+pub struct SchedulerBuilder {
+    store: Arc<dyn JobStore>,
+    config: Config,
+}
+
+impl SchedulerBuilder {
+    pub fn config(mut self, config: Config) -> Self {
+        self.config = config;
+        self
+    }
+
+    pub fn concurrency(mut self, limit: u32) -> Self {
+        self.config.concurrency = limit;
+        self
+    }
+
+    /// # Errors
+    /// Rejects invalid timing and capacity.
+    pub fn build(self) -> Result<Scheduler> {
+        Scheduler::new(self.store, self.config)
+    }
+}
+
 /// A replica with a bounded number of concurrent handlers.
 ///
 /// # Examples
@@ -72,11 +122,18 @@ pub struct Scheduler {
     resilience: Resilience,
     metrics: Metrics,
     worker: Worker,
-    health: Health,
     batch: bool,
+    outbox: Option<Outbox>,
 }
 
 impl Scheduler {
+    pub fn builder(store: Arc<dyn JobStore>) -> SchedulerBuilder {
+        SchedulerBuilder {
+            store,
+            config: Config::default(),
+        }
+    }
+
     /// # Errors
     /// Rejects zero capacity, invalid timing and heartbeats at or beyond expiry.
     pub fn new(store: Arc<dyn JobStore>, config: Config) -> Result<Self> {
@@ -98,9 +155,24 @@ impl Scheduler {
             resilience: Resilience::default(),
             metrics: Metrics::default(),
             worker: Worker::default(),
-            health: Health::default(),
             batch: false,
+            outbox: None,
         })
+    }
+
+    /// Forward all claimed occurrences to a separate durable queue. Run a
+    /// normal scheduler on that queue to execute handlers or publish to a broker.
+    /// Local handlers and completion batching are unused in dispatcher mode.
+    /// # Errors
+    /// Returns configuration errors. The destination queue must be declared.
+    pub fn dispatcher(
+        store: Arc<dyn OutboxStore>,
+        config: Config,
+        destination: Route,
+    ) -> Result<Self> {
+        let mut scheduler = Self::new(store.clone(), config)?;
+        scheduler.outbox = Some(Outbox { store, destination });
+        Ok(scheduler)
     }
 
     /// # Errors
@@ -132,7 +204,7 @@ impl Scheduler {
     }
 
     pub fn health(&self) -> Health {
-        self.health.clone()
+        self.metrics.health()
     }
 
     /// Install a Unix SIGTERM listener, then drain on termination.
@@ -159,7 +231,19 @@ impl Scheduler {
     pub fn register<F, Fut>(&mut self, name: impl Into<String>, handler: F)
     where
         F: Fn(Job) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = HandlerResult> + Send + 'static,
+        Fut: Future<Output = std::result::Result<(), String>> + Send + 'static,
+    {
+        self.register_with_context(name, move |ctx| {
+            let result = handler(ctx.job);
+            async move { result.await.map_err(JobError::Transient) }
+        });
+    }
+
+    /// Register a cooperative handler with typed failures and per-attempt cancellation.
+    pub fn register_with_context<F, Fut>(&mut self, name: impl Into<String>, handler: F)
+    where
+        F: Fn(JobContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = JobResult> + Send + 'static,
     {
         self.handlers
             .insert(name.into(), Arc::new(move |job| Box::pin(handler(job))));
@@ -171,10 +255,19 @@ impl Scheduler {
     /// # Errors
     /// Returns the first worker or persistence error after draining the replica.
     pub async fn run(self, stop: CancellationToken) -> Result<()> {
-        let _liveness = Running(self.health.clone());
-        self.health.set_ready(false);
+        if self
+            .outbox
+            .as_ref()
+            .is_some_and(|outbox| outbox.destination.queue() == self.worker.route.queue())
+        {
+            return Err(SchedError::Invalid(
+                "dispatch requires a separate destination queue",
+            ));
+        }
+        let _liveness = Running(self.metrics.health());
+        self.health().set_ready(false);
         let mut writer = JoinSet::new();
-        let completions = self.batch.then(|| {
+        let completions = (self.batch && self.outbox.is_none()).then(|| {
             let (tx, rx) = tokio::sync::mpsc::channel(256);
             writer.spawn(persist(
                 self.store.clone(),
@@ -204,7 +297,7 @@ impl Scheduler {
                         self.store.claim_for(&self.worker, free.min(512), self.config.lease_duration))
                         .await.map_err(SchedError::store).and_then(|result| result);
                     self.metrics.poll(started.elapsed(),batch.is_err());
-                    self.health.set_ready(batch.is_ok() && !stop.is_cancelled());
+                    self.health().set_ready(batch.is_ok() && !stop.is_cancelled());
                     match batch {
                         Ok(claims) => {
                             backoff = self.config.poll_interval;
@@ -219,8 +312,16 @@ impl Scheduler {
                                 let span = info_span!("schedlock.run", id = %claim.job.id,
                                     handler = %claim.job.handler, retries = claim.job.retries,
                                     scheduled_at = %claim.job.scheduled_at);
-                                workers.spawn(execute((self.store.clone(),completions.clone()), self.config, self.resilience, self.metrics.clone(), claim, handler, started)
-                                    .instrument(span));
+                                let delivery = Delivery {
+                                    store: self.store.clone(),
+                                    completions: completions.clone(),
+                                    outbox: self.outbox.clone(),
+                                    cancellation: stop.child_token(),
+                                };
+                                workers.spawn(execute(
+                                    delivery, self.config, self.resilience, self.metrics.clone(),
+                                    claim, handler, started,
+                                ).instrument(span));
                             }
                         }
                         Err(e @ SchedError::Invalid(_)) => {
@@ -239,7 +340,7 @@ impl Scheduler {
                 }
             }
         }
-        self.health.set_ready(false);
+        self.health().set_ready(false);
         drop(completions);
         while let Some(result) = workers.join_next().await {
             collect(result, &mut failure);
@@ -295,8 +396,26 @@ async fn persist(
     }
 }
 
+#[derive(Clone)]
+struct Outbox {
+    store: Arc<dyn OutboxStore>,
+    destination: Route,
+}
+
+struct Delivery {
+    store: Arc<dyn JobStore>,
+    completions: Option<Sender>,
+    outbox: Option<Outbox>,
+    cancellation: CancellationToken,
+}
+
 async fn execute(
-    (store, completions): (Arc<dyn JobStore>, Option<Sender>),
+    Delivery {
+        store,
+        completions,
+        outbox,
+        cancellation,
+    }: Delivery,
     config: Config,
     limits: Resilience,
     metrics: Metrics,
@@ -304,6 +423,7 @@ async fn execute(
     handler: Option<Handler>,
     started: Instant,
 ) -> Result<()> {
+    let _cancel = cancellation.clone().drop_guard();
     let _active = metrics.start();
     let began = Instant::now();
     let mut timed_out = false;
@@ -316,11 +436,19 @@ async fn execute(
         let lease = claim.lease;
         // A task boundary catches panics. The timer runs independently of database renewals.
         let mut task = JoinSet::new();
+        let ctx = JobContext {
+            job: claim.job,
+            cancellation: cancellation.clone(),
+        };
+        let dispatch = outbox.is_some();
         let run = async move {
             tokio::time::timeout(limits.execution_timeout, async move {
+                if dispatch {
+                    return Ok(());
+                }
                 match handler {
-                    Some(handler) => handler(claim.job).await,
-                    None => Err("unregistered handler".to_owned()),
+                    Some(handler) => handler(ctx).await,
+                    None => Err(JobError::Transient("unregistered handler".to_owned())),
                 }
             })
             .await
@@ -332,14 +460,14 @@ async fn execute(
         let outcome = loop {
             tokio::select! {
                 biased;
-                _ = sleep_until(deadline) => return Err(SchedError::LeaseLost),
+                _ = sleep_until(deadline) => return revoke(&cancellation,&mut task).await,
                 Some(outcome) = task.join_next() => break match outcome {
                     Ok(Ok(result)) => result,
                     Ok(Err(_)) => {
                         timed_out = true;
-                        Err("execution timeout".to_owned())
+                        Err(JobError::Transient("execution timeout".to_owned()))
                     }
-                    Err(_) => Err("handler panicked or was aborted".to_owned()),
+                    Err(_) => Err(JobError::Transient("handler panicked or was aborted".to_owned())),
                 },
                 _ = sleep_until(heartbeat) => {
                     let sent = Instant::now();
@@ -351,9 +479,9 @@ async fn execute(
                             deadline = sent + config.lease_duration;
                             heartbeat = sent + config.heartbeat_interval;
                         }
-                        Ok(Err(SchedError::LeaseLost)) => return Err(SchedError::LeaseLost),
+                        Ok(Err(SchedError::LeaseLost)) => return revoke(&cancellation,&mut task).await,
                         _ => {
-                            metrics.store_error();
+                            metrics.renew_error();
                             warn!("heartbeat failed");
                             let remaining = deadline.saturating_duration_since(Instant::now());
                             let retry = config.heartbeat_interval.min(remaining / 2).max(Duration::from_millis(10));
@@ -363,6 +491,7 @@ async fn execute(
                 }
             }
         };
+        cancellation.cancel();
         let mut delay = Duration::from_millis(25);
         // Retry the same fenced write, never the handler. An ambiguous commit may
         // produce LeaseLost, which must not be reported as a confirmed success.
@@ -374,7 +503,13 @@ async fn execute(
             let write = async {
                 match &outcome {
                     Ok(()) => {
-                        if let Some(sender) = &completions {
+                        if let Some(outbox) = &outbox {
+                            outbox
+                                .store
+                                .dispatch(lease, &outbox.destination)
+                                .await
+                                .map(|_| ())
+                        } else if let Some(sender) = &completions {
                             let (tx, rx) = tokio::sync::oneshot::channel();
                             sender.send((lease, tx)).await.map_err(SchedError::store)?;
                             rx.await.map_err(SchedError::store)?
@@ -382,7 +517,14 @@ async fn execute(
                             store.complete_trigger(lease).await
                         }
                     }
-                    Err(message) => store.fail_trigger(lease, message.clone()).await,
+                    Err(JobError::Transient(message)) => {
+                        store.fail_trigger(lease, message.clone()).await
+                    }
+                    Err(JobError::Permanent(message)) => {
+                        store
+                            .update(lease, Update::Permanent(message.clone()))
+                            .await
+                    }
                 }
             };
             let result = tokio::time::timeout_at(deadline.min(now + limits.store_timeout), write)
@@ -391,7 +533,7 @@ async fn execute(
                 .and_then(|r| r);
             match result {
                 Err(SchedError::Store(_)) => {
-                    metrics.store_error();
+                    metrics.write_error();
                     sleep_until(deadline.min(Instant::now() + Jitter::Equal.sample(delay))).await;
                     delay = (delay * 2).min(Duration::from_secs(1));
                 }
@@ -424,4 +566,13 @@ async fn execute(
         span.end();
     }
     result
+}
+
+async fn revoke<T: 'static>(cancel: &CancellationToken, handler: &mut JoinSet<T>) -> Result<()> {
+    cancel.cancel();
+    // Give cooperative handlers a bounded chance to observe revocation. Ignore
+    // their result, then abort any remaining task. No stale write is attempted.
+    let _ = tokio::time::timeout(Duration::from_millis(10), handler.join_next()).await;
+    handler.abort_all();
+    Err(SchedError::LeaseLost)
 }
