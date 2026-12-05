@@ -303,7 +303,7 @@ The summary reports the observation delay, acknowledgements received by the
 deadline, elapsed drain time and due-to-handler p50, p95 and p99.
 
 A green process capacity test verifies correctness within the timeout.
-Check the capacity job summaries separately for throughput. If submissions
+Check the PostgreSQL and MariaDB job summaries for throughput. If submissions
 fall behind, inspect pool wait times and insert latency. If acknowledgements
 keep up but completions lag, inspect the oldest due time, database locks,
 transaction times and handler latency. A persistent gap means the queue is

@@ -222,8 +222,9 @@ The last two commands use Testcontainers and require Docker. They start
 isolated databases. CI runs the same suite on PostgreSQL 14 and 16 and
 MariaDB 10.6 and 11.4. It checks 100 distinct executions across ten schedulers,
 upgrades the original schema, isolates a corrupt row, and tests recovery,
-administration, retries and graceful shutdown. Separate CI jobs run database
-failover drills, dependency checks and performance benchmarks. The Kubernetes
+administration, retries and graceful shutdown. CI runs three jobs. The Rust job
+checks the API, dependencies and benchmarks. Each database job runs both
+versions, failover drills, capacity tests and Kubernetes tests. The Kubernetes
 tests roll three pods, reduce the deployment to two pods and require at
 least 500 completed jobs/s. They report whether the two pods reach 1,000/s. See the
 [verification procedures](docs/OPERATIONS.md#verify-a-deployment).
