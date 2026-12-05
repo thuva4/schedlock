@@ -9,129 +9,74 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  rust:
+  checks:
+    name: Rust and security
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
-      - name: Public API, recovery and telemetry integration tests
-        run: cargo test --locked -p schedlock-core --all-features --test contract --test resilience --test otel
-      - run: cargo check -p schedlock --no-default-features --locked
-      - run: cargo check -p schedlock --features postgres --locked
-      - run: cargo check -p schedlock --features mariadb --locked
-      - run: cargo doc --no-deps --workspace --all-features --locked
+      - name: Check Rust, test the API and benchmark throughput
         env:
           RUSTDOCFLAGS: -D warnings
-  database:
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
+          cargo check -p schedlock --no-default-features --locked
+          cargo check -p schedlock --features postgres --locked
+          cargo check -p schedlock --features mariadb --locked
+          cargo doc --no-deps --workspace --all-features --locked
+          cargo test --locked -p schedlock-core --all-features --test contract --test resilience --test otel
+          cargo bench --locked -p schedlock-core --bench throughput
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Check dependency advisories
+        run: |
+          cargo audit --json > "$RUNNER_TEMP/audit.json" || test "$?" -eq 1
+          python3 scripts/review-audit.py < "$RUNNER_TEMP/audit.json"
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before != '0000000000000000000000000000000000000000')
+        with:
+          baseline-rev: ${{ github.event.pull_request.base.sha || github.event.before }}
+          feature-group: all-features
+
+  integration:
+    name: ${{ matrix.backend }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { backend: postgres, tag: '14' }
-          - { backend: postgres, tag: '16' }
-          - { backend: mariadb, tag: '10.6' }
-          - { backend: mariadb, tag: '11.4' }
+          - { backend: postgres, versions: '14 16' }
+          - { backend: mariadb, versions: '10.6 11.4' }
+    env:
+      DB_BACKEND: ${{ matrix.backend }}
+      LOAD_SECONDS: '30'
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ${{ matrix.backend }}
-      - run: cargo test --locked -p schedlock-${{ matrix.backend }} --test cluster -- --ignored --nocapture
-        env:
-          DB_TAG: ${{ matrix.tag }}
-          LOAD_SECONDS: "30"
-
-  semver:
-    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before != '0000000000000000000000000000000000000000')
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-      - uses: obi1kenobi/cargo-semver-checks-action@v2
-        with:
-          baseline-rev: ${{ github.event.pull_request.base.sha || github.event.before }}
-          feature-group: all-features
-
-  failover:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        backend: [postgres, mariadb]
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: bash scripts/failover.sh ${{ matrix.backend }}
-
-  capacity:
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        backend: [postgres, mariadb]
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: capacity
-      - name: Worker loss, 1000 jobs/s baseline and 10000 jobs/s burst
-        run: cargo test --release --locked -p schedlock --all-features --test capacity -- --ignored --nocapture
-        env:
-          DB_BACKEND: ${{ matrix.backend }}
-
-  benchmark:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo bench --locked -p schedlock-core --bench throughput
-
-  security:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit
-      - name: Check advisories and reviewed dependency paths
+      - name: Test both database versions and primary failover
         run: |
-          cargo audit --json > "$RUNNER_TEMP/audit.json" || test "$?" -eq 1
-          python3 scripts/review-audit.py < "$RUNNER_TEMP/audit.json"
-
-  kubernetes:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        backend: [postgres, mariadb]
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: capacity
+          for version in ${{ matrix.versions }}; do
+            echo "::group::$DB_BACKEND $version"
+            DB_TAG="$version" cargo test --locked -p "schedlock-$DB_BACKEND" --test cluster -- --ignored --nocapture
+            echo "::endgroup::"
+          done
+          bash scripts/failover.sh "$DB_BACKEND"
+      - name: Test worker loss, sustained load and bursts
+        run: cargo test --release --locked -p schedlock --all-features --test capacity -- --ignored --nocapture
       - uses: helm/kind-action@v1
         with:
           cluster_name: schedlock
-      - name: Roll three active pods, drain one and verify at least 500 jobs/s
-        run: bash scripts/multipod.sh ${{ matrix.backend }} schedlock
+      - name: Test pod recovery and verify at least 500 jobs/s
+        run: bash scripts/multipod.sh "$DB_BACKEND" schedlock
