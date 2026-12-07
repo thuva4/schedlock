@@ -2,8 +2,16 @@
 use async_trait::async_trait;
 use schedlock_core::*;
 use sqlx::{FromRow, Row as _};
-use sqlx::{PgConnection, PgPool, types::Json};
-use std::time::Duration;
+use sqlx::{
+    PgConnection, PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+    types::Json,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    str::FromStr,
+    time::Duration,
+};
 
 pub use sqlx;
 
@@ -38,12 +46,31 @@ impl PostgresStore {
         self
     }
 
+    /// Connect with a 5-second pool acquisition timeout and server-side statement,
+    /// lock, and idle-in-transaction timeouts (`30s`, `5s`, `15s`).
+    ///
     /// # Errors
-    /// Returns a store error if the connection cannot be established.
+    /// Returns a store error if the URL is invalid or the connection cannot be established.
     pub async fn connect(url: &str) -> Result<Self> {
-        Ok(Self::new(
-            PgPool::connect(url).await.map_err(SchedError::store)?,
-        ))
+        let options = PgConnectOptions::from_str(url).map_err(SchedError::store)?;
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(5))
+            .after_connect(|conn, _meta| {
+                Box::pin(async move {
+                    sqlx::query(
+                        "SELECT set_config('statement_timeout', '30s', false),
+                                set_config('lock_timeout', '5s', false),
+                                set_config('idle_in_transaction_session_timeout', '15s', false)",
+                    )
+                    .execute(conn)
+                    .await?;
+                    Ok(())
+                })
+            })
+            .connect_with(options)
+            .await
+            .map_err(SchedError::store)?;
+        Ok(Self::new(pool))
     }
 
     /// # Errors
@@ -304,22 +331,37 @@ impl JobStore for PostgresStore {
             ids.push_bind(lease.id.to_string());
         }
         select.push(") ORDER BY id FOR UPDATE");
-        let mut rows = std::collections::HashMap::new();
-        for row in select
-            .build_query_as::<Row>()
+        let mut rows = HashMap::new();
+        let mut corrupt = HashSet::new();
+        for raw in select
+            .build()
             .persistent(false)
             .fetch_all(&mut *tx)
             .await
             .map_err(SchedError::store)?
         {
-            let row = Record::try_from(row)?;
-            rows.insert(row.trigger.id, row);
+            let id_str: String = raw.try_get("id").map_err(SchedError::store)?;
+            let id = Uuid::parse_str(&id_str).map_err(SchedError::store)?;
+            match Row::from_row(&raw)
+                .map_err(SchedError::store)
+                .and_then(Record::try_from)
+            {
+                Ok(row) => {
+                    rows.insert(row.trigger.id, row);
+                }
+                Err(_) => {
+                    corrupt.insert(id);
+                }
+            }
         }
         let at = now(&mut tx).await?;
         let mut changes = Vec::new();
         let results = leases
             .iter()
             .map(|lease| {
+                if corrupt.contains(&lease.id) {
+                    return Err(SchedError::Invalid("invalid stored trigger"));
+                }
                 let row = rows.get_mut(&lease.id).ok_or(SchedError::LeaseLost)?;
                 let event = row
                     .update_event(*lease, at, Update::Complete, self.jitter)?

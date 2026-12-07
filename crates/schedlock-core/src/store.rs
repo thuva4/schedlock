@@ -183,16 +183,33 @@ impl Record {
             Update::Complete => self.advance(self.resume_at),
             Update::Fail(error) | Update::Permanent(error) => {
                 let policy = &self.trigger.retry;
+                let mut overflowed = false;
                 if !permanent && self.retries < policy.max_retries {
-                    self.available_at = add(now, policy.delay(self.retries))?;
-                    self.retries += 1;
-                    self.state = State::Failed;
+                    if let Ok(next_at) = add(now, policy.delay(self.retries)) {
+                        self.available_at = next_at;
+                        self.retries += 1;
+                        self.state = State::Failed;
+                    } else {
+                        overflowed = true;
+                        self.state = State::DeadLetter;
+                    }
                 } else {
                     self.state = State::DeadLetter;
                     // Preserve the successor for a later administrative replay.
                 }
+                let diagnostic = if overflowed {
+                    format!("retry backoff timestamp overflow: {error}")
+                } else {
+                    error
+                };
                 // Keep the diagnostic within MariaDB TEXT and PostgreSQL text limits.
-                self.last_error = Some(error.chars().filter(|c| *c != '\0').take(8192).collect());
+                self.last_error = Some(
+                    diagnostic
+                        .chars()
+                        .filter(|c| *c != '\0')
+                        .take(8192)
+                        .collect(),
+                );
             }
         }
         self.lease_id = None;

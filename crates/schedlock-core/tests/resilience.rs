@@ -99,11 +99,15 @@ async fn outage_hung_poll_and_uncertain_commit() {
             async { Ok(()) }
         });
         let result = timeout(SECOND * 4, scheduler.run(stop)).await.unwrap();
-        if ambiguous {
-            assert!(matches!(result, Err(SchedError::LeaseLost)));
-        } else {
-            result.unwrap();
-        }
+        result.unwrap();
+        let text = metrics.prometheus();
+        assert!(
+            text.contains(&format!(
+                "schedlock_lease_losses_total {}\n",
+                usize::from(ambiguous)
+            )),
+            "{text}"
+        );
         assert_eq!(store.writes.load(SeqCst), 2);
         assert!(
             metrics
@@ -171,6 +175,7 @@ async fn lost_heartbeat_aborts_handler() {
     let started = CancellationToken::new();
     let ready = started.clone();
     let mut scheduler = runner(store.clone());
+    let metrics = scheduler.metrics();
     let stop = CancellationToken::new();
     scheduler.register("work", move |_| {
         ready.cancel();
@@ -180,10 +185,12 @@ async fn lost_heartbeat_aborts_handler() {
     timeout(SECOND, started.cancelled()).await.unwrap();
     store.administer(id, Command::Cancel).await.unwrap();
     stop.cancel();
-    assert!(matches!(
-        timeout(SECOND * 2, task).await.unwrap().unwrap(),
-        Err(SchedError::LeaseLost)
-    ));
+    timeout(SECOND * 2, task).await.unwrap().unwrap().unwrap();
+    assert!(
+        metrics
+            .prometheus()
+            .contains("schedlock_lease_losses_total 1\n")
+    );
     assert_eq!(
         store
             .history(id, 0, 10)
@@ -322,15 +329,30 @@ async fn cooperative_handlers_observe_shutdown_and_lease_revocation() {
             },
         )
         .unwrap();
+        let metrics = scheduler.metrics();
         let started = CancellationToken::new();
         let observed = CancellationToken::new();
-        let (ready, signal) = (started.clone(), observed.clone());
+        let saw_shutdown = Arc::new(AtomicUsize::new(0));
+        let saw_lease_lost = Arc::new(AtomicUsize::new(0));
+        let (ready, signal, s_flag, l_flag) = (
+            started.clone(),
+            observed.clone(),
+            saw_shutdown.clone(),
+            saw_lease_lost.clone(),
+        );
         scheduler.register_with_context("wait", move |ctx| {
-            let (ready, signal) = (ready.clone(), signal.clone());
+            let (ready, signal, s_flag, l_flag) = (
+                ready.clone(),
+                signal.clone(),
+                s_flag.clone(),
+                l_flag.clone(),
+            );
             async move {
                 assert_eq!(ctx.job.id, id);
                 ready.cancel();
                 ctx.cancellation.cancelled().await;
+                s_flag.store(usize::from(ctx.shutdown.is_cancelled()), SeqCst);
+                l_flag.store(usize::from(ctx.lease_lost.is_cancelled()), SeqCst);
                 signal.cancel();
                 Ok(())
             }
@@ -345,12 +367,13 @@ async fn cooperative_handlers_observe_shutdown_and_lease_revocation() {
         }
         timeout(SECOND, observed.cancelled()).await.unwrap();
         stop.cancel();
-        let outcome = timeout(SECOND, run).await.unwrap().unwrap();
-        if revoke {
-            assert!(matches!(outcome, Err(SchedError::LeaseLost)));
-        } else {
-            outcome.unwrap();
-        }
+        timeout(SECOND, run).await.unwrap().unwrap().unwrap();
+        assert_eq!(saw_shutdown.load(SeqCst), usize::from(!revoke));
+        assert_eq!(saw_lease_lost.load(SeqCst), usize::from(revoke));
+        assert!(metrics.prometheus().contains(&format!(
+            "schedlock_lease_losses_total {}\n",
+            usize::from(revoke)
+        )));
         let history = store.history(id, 0, 5).await.unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(
@@ -449,16 +472,25 @@ async fn temporary_renewal_error_preserves_the_handler() {
         .build()
         .unwrap();
     let health = scheduler.health();
-    let (calls, done) = (store.clone(), stop.clone());
+    let (calls, done, probe) = (store.clone(), stop.clone(), health.clone());
     scheduler.register_with_context("slow", move |ctx| {
-        let (calls, done, health) = (calls.clone(), done.clone(), health.clone());
+        let (calls, done, health) = (calls.clone(), done.clone(), probe.clone());
         async move {
-            while calls.writes.load(SeqCst) < 2 {
-                sleep(Duration::from_millis(5)).await;
+            let mut saw_unready = false;
+            while calls.writes.load(SeqCst) < 2 || !health.is_ready() {
+                if !health.is_ready() {
+                    saw_unready = true;
+                }
+                sleep(Duration::from_millis(1)).await;
             }
             assert!(!ctx.cancellation.is_cancelled());
-            assert!(health.is_live() && !health.is_ready());
+            assert!(saw_unready);
+            assert!(health.is_live() && health.is_ready());
             done.cancel();
+            while health.is_ready() {
+                sleep(Duration::from_millis(1)).await;
+            }
+            assert!(health.is_live() && !health.is_ready());
             Ok(())
         }
     });
@@ -467,6 +499,7 @@ async fn temporary_renewal_error_preserves_the_handler() {
         .await
         .unwrap()
         .unwrap();
+    assert!(!health.is_live() && !health.is_ready());
     assert!(
         metrics
             .prometheus()
@@ -476,4 +509,228 @@ async fn temporary_renewal_error_preserves_the_handler() {
         store.get(id).await.unwrap().unwrap().state,
         State::Completed
     );
+}
+
+#[tokio::test]
+async fn execution_timeout_cancels_handler_before_abort() {
+    let store = Arc::new(MemoryStore::default());
+    let trigger = Trigger::once("slow", Utc::now());
+    let id = trigger.id;
+    store.insert(trigger).await.unwrap();
+    let observed = CancellationToken::new();
+    let seen = observed.clone();
+    let stop = CancellationToken::new();
+    let done = stop.clone();
+    let mut scheduler = Scheduler::new(
+        store.clone(),
+        Config {
+            concurrency: 1,
+            poll_interval: Duration::from_millis(10),
+            heartbeat_interval: Duration::from_millis(200),
+            lease_duration: SECOND,
+        },
+    )
+    .unwrap()
+    .with_resilience(Resilience {
+        execution_timeout: Duration::from_millis(60),
+        store_timeout: Duration::from_millis(40),
+        max_poll_backoff: Duration::from_millis(80),
+    })
+    .unwrap()
+    .with_cancellation_grace(Duration::from_millis(80))
+    .unwrap();
+    let metrics = scheduler.metrics();
+    scheduler.register_with_context("slow", move |ctx| {
+        let (seen, done) = (seen.clone(), done.clone());
+        async move {
+            ctx.cancellation.cancelled().await;
+            assert!(!ctx.shutdown.is_cancelled());
+            assert!(!ctx.lease_lost.is_cancelled());
+            seen.cancel();
+            done.cancel();
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+    });
+    timeout(SECOND * 3, scheduler.run(stop))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(observed.is_cancelled());
+    let row = store.get(id).await.unwrap().unwrap();
+    assert_eq!(row.state, State::DeadLetter);
+    assert_eq!(row.last_error.as_deref(), Some("execution timeout"));
+    assert!(
+        metrics
+            .prometheus()
+            .contains("schedlock_timeouts_total 1\n")
+    );
+}
+
+struct FlakyFinalWrite {
+    data: MemoryStore,
+    fail_completes: AtomicUsize,
+}
+
+#[async_trait]
+impl JobStore for FlakyFinalWrite {
+    async fn insert(&self, trigger: Trigger) -> Result<()> {
+        self.data.insert(trigger).await
+    }
+    async fn get(&self, id: Uuid) -> Result<Option<Record>> {
+        self.data.get(id).await
+    }
+    async fn claim_due_triggers(&self, limit: u32, ttl: Duration) -> Result<Vec<Claim>> {
+        self.data.claim_due_triggers(limit, ttl).await
+    }
+    async fn update(&self, lease: Lease, update: Update) -> Result<()> {
+        if matches!(update, Update::Complete)
+            && self
+                .fail_completes
+                .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            return Err(offline());
+        }
+        self.data.update(lease, update).await
+    }
+}
+
+#[tokio::test]
+async fn final_write_retries_renew_lease() {
+    let store = Arc::new(FlakyFinalWrite {
+        data: MemoryStore::default(),
+        fail_completes: AtomicUsize::new(4),
+    });
+    let trigger = Trigger::once("work", Utc::now());
+    let id = trigger.id;
+    store.insert(trigger).await.unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let stop = CancellationToken::new();
+    let done = stop.clone();
+    let mut scheduler = Scheduler::new(
+        store.clone(),
+        Config {
+            concurrency: 1,
+            poll_interval: Duration::from_millis(10),
+            heartbeat_interval: Duration::from_millis(30),
+            lease_duration: Duration::from_millis(120),
+        },
+    )
+    .unwrap()
+    .with_resilience(Resilience {
+        execution_timeout: SECOND,
+        store_timeout: Duration::from_millis(30),
+        max_poll_backoff: Duration::from_millis(80),
+    })
+    .unwrap();
+    let metrics = scheduler.metrics();
+    scheduler.register("work", move |_| {
+        count.fetch_add(1, SeqCst);
+        done.cancel();
+        async { Ok(()) }
+    });
+    timeout(SECOND * 3, scheduler.run(stop))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(calls.load(SeqCst), 1);
+    assert_eq!(
+        store.get(id).await.unwrap().unwrap().state,
+        State::Completed
+    );
+    let text = metrics.prometheus();
+    assert!(text.contains("schedlock_write_errors_total 4\n"), "{text}");
+    assert!(text.contains("schedlock_lease_losses_total 0\n"), "{text}");
+}
+
+struct SlowBatchStore {
+    data: MemoryStore,
+    batches: AtomicUsize,
+}
+
+#[async_trait]
+impl JobStore for SlowBatchStore {
+    async fn insert(&self, trigger: Trigger) -> Result<()> {
+        self.data.insert(trigger).await
+    }
+    async fn get(&self, id: Uuid) -> Result<Option<Record>> {
+        self.data.get(id).await
+    }
+    async fn claim_due_triggers(&self, limit: u32, ttl: Duration) -> Result<Vec<Claim>> {
+        self.data.claim_due_triggers(limit, ttl).await
+    }
+    async fn update(&self, lease: Lease, update: Update) -> Result<()> {
+        self.data.update(lease, update).await
+    }
+    async fn complete_batch(&self, leases: &[Lease]) -> Result<Vec<Result<()>>> {
+        if self.batches.fetch_add(1, SeqCst) < 2 {
+            sleep(Duration::from_millis(70)).await;
+        }
+        self.data.complete_batch(leases).await
+    }
+}
+
+#[tokio::test]
+async fn batched_completion_waits_past_store_timeout_without_duplicate_lease_loss() {
+    let store = Arc::new(SlowBatchStore {
+        data: MemoryStore::default(),
+        batches: AtomicUsize::new(0),
+    });
+    let first = Trigger::once("work", Utc::now()).payload(1);
+    let second = Trigger::once("work", Utc::now()).payload(2);
+    let (id1, id2) = (first.id, second.id);
+    store.insert(first).await.unwrap();
+    store.insert(second).await.unwrap();
+    let completed = Arc::new(AtomicUsize::new(0));
+    let done = CancellationToken::new();
+    let stop = done.clone();
+    let mut scheduler = Scheduler::new(
+        store.clone(),
+        Config {
+            concurrency: 2,
+            poll_interval: Duration::from_millis(10),
+            heartbeat_interval: Duration::from_millis(400),
+            lease_duration: SECOND * 2,
+        },
+    )
+    .unwrap()
+    .with_resilience(Resilience {
+        execution_timeout: SECOND,
+        store_timeout: Duration::from_millis(90),
+        max_poll_backoff: Duration::from_millis(100),
+    })
+    .unwrap()
+    .with_completion_batching();
+    let metrics = scheduler.metrics();
+    scheduler.register("work", move |job| {
+        let completed = completed.clone();
+        let done = done.clone();
+        async move {
+            if job.payload == 2 {
+                // Enter the second batch after the first slow batch is already in flight.
+                sleep(Duration::from_millis(20)).await;
+            }
+            if completed.fetch_add(1, SeqCst) + 1 == 2 {
+                done.cancel();
+            }
+            Ok(())
+        }
+    });
+    timeout(SECOND * 3, scheduler.run(stop))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store.get(id1).await.unwrap().unwrap().state,
+        State::Completed
+    );
+    assert_eq!(
+        store.get(id2).await.unwrap().unwrap().state,
+        State::Completed
+    );
+    let text = metrics.prometheus();
+    assert!(text.contains("schedlock_write_errors_total 0\n"), "{text}");
+    assert!(text.contains("schedlock_lease_losses_total 0\n"), "{text}");
 }

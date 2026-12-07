@@ -60,7 +60,9 @@ store.migrate().await?;
 ```
 
 Use `docker compose up -d --wait` for the local databases. The Compose credentials
-are for local development. Use `new(pool)` to supply a configured SQLx pool.
+are for local development. `connect()` sets a 5-second pool acquisition timeout and
+session-level statement, lock, and idle-transaction timeouts (`30s`, `5s`, `15s`).
+Use `new(pool)` to supply a configured SQLx pool with equivalent limits.
 The built-in migrator uses SQLx's migration history table. If the application
 already manages migrations, apply the [PostgreSQL migrations](crates/schedlock-postgres/migrations)
 or [MariaDB migrations](crates/schedlock-mariadb/migrations) in numerical
@@ -163,12 +165,17 @@ lease token before renewal or completion. Another replica can reclaim an
 expired lease. Keep handlers asynchronous so the runtime can renew leases.
 
 A transient renewal error triggers retries within the existing lease. A
-confirmed loss or local expiry cancels `ctx.cancellation`. The runtime gives
-the handler up to 10 ms to observe cancellation, ignores its result and aborts
-any remaining task. On shutdown, the same token signals the handler to drain.
-A handler that returns success during shutdown still needs a valid lease.
-The token also signals the end of an attempt. Pass a clone to child tasks.
-Blocking calls and external effects can outlive cancellation.
+confirmed loss or local expiry cancels `ctx.lease_lost` and `ctx.cancellation`.
+The runtime gives the handler a configurable cancellation grace period
+(10 ms by default, set via `with_cancellation_grace`) to observe cancellation,
+ignores its result and aborts any remaining task. Execution timeouts also cancel
+`ctx.cancellation` and wait for that grace window before aborting. On shutdown,
+`ctx.shutdown` and `ctx.cancellation` signal the handler to drain without
+cancelling `ctx.lease_lost`. A handler that returns success during shutdown
+still needs a valid lease, and final-write retries continue renewing the lease
+until completion or expiry. The tokens also signal the end of an attempt. Pass a
+clone to child tasks. Blocking calls and external effects can outlive
+cancellation.
 
 **Recovery provides at-least-once delivery.** A worker can crash after an
 external effect and before it records completion. Deduplicate effects using

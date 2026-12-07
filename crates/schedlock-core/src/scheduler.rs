@@ -29,12 +29,14 @@ impl<E: std::error::Error> From<E> for JobError {
 
 pub type JobResult = std::result::Result<(), JobError>;
 
-/// The child token is cancelled on shutdown or when this attempt ends.
+/// The child tokens signal shutdown, lease revocation, or end-of-attempt cancellation.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct JobContext {
     pub job: Job,
     pub cancellation: CancellationToken,
+    pub shutdown: CancellationToken,
+    pub lease_lost: CancellationToken,
 }
 
 type Handler =
@@ -120,6 +122,7 @@ pub struct Scheduler {
     config: Config,
     handlers: HashMap<String, Handler>,
     resilience: Resilience,
+    cancellation_grace: Duration,
     metrics: Metrics,
     worker: Worker,
     batch: bool,
@@ -153,6 +156,7 @@ impl Scheduler {
             config,
             handlers: HashMap::new(),
             resilience: Resilience::default(),
+            cancellation_grace: Duration::from_millis(10),
             metrics: Metrics::default(),
             worker: Worker::default(),
             batch: false,
@@ -184,8 +188,24 @@ impl Scheduler {
             limits.max_poll_backoff,
         ] {
             domain::add(Utc::now(), d)?;
+            if Instant::now().checked_add(d).is_none() {
+                return Err(SchedError::Invalid("resilience duration overflow"));
+            }
         }
         self.resilience = limits;
+        Ok(self)
+    }
+
+    /// Set how long cooperative handlers are given to observe cancellation after
+    /// an execution timeout or lease revocation before the task is aborted.
+    ///
+    /// # Errors
+    /// Rejects unrepresentable durations.
+    pub fn with_cancellation_grace(mut self, grace: Duration) -> Result<Self> {
+        if Instant::now().checked_add(grace).is_none() {
+            return Err(SchedError::Invalid("cancellation grace duration overflow"));
+        }
+        self.cancellation_grace = grace;
         Ok(self)
     }
 
@@ -251,9 +271,10 @@ impl Scheduler {
 
     /// Stop polling on cancellation. Drain all claims, including an in-progress batch.
     /// Poll failures use capped exponential backoff with equal jitter.
+    /// Routine lease losses are logged and counted via metrics without failing shutdown.
     ///
     /// # Errors
-    /// Returns the first worker or persistence error after draining the replica.
+    /// Returns the first non-lease-loss worker or persistence error after draining the replica.
     pub async fn run(self, stop: CancellationToken) -> Result<()> {
         if self
             .outbox
@@ -265,10 +286,10 @@ impl Scheduler {
             ));
         }
         let _liveness = Running(self.metrics.health());
-        self.health().set_ready(false);
+        self.health().start();
         let mut writer = JoinSet::new();
         let completions = (self.batch && self.outbox.is_none()).then(|| {
-            let (tx, rx) = tokio::sync::mpsc::channel(256);
+            let (tx, rx) = tokio::sync::mpsc::channel((self.config.concurrency as usize).max(256));
             writer.spawn(persist(
                 self.store.clone(),
                 rx,
@@ -297,7 +318,14 @@ impl Scheduler {
                         self.store.claim_for(&self.worker, free.min(512), self.config.lease_duration))
                         .await.map_err(SchedError::store).and_then(|result| result);
                     self.metrics.poll(started.elapsed(),batch.is_err());
-                    self.health().set_ready(batch.is_ok() && !stop.is_cancelled());
+                    let health = self.health();
+                    if stop.is_cancelled() {
+                        health.draining();
+                    } else if batch.is_ok() {
+                        health.available();
+                    } else {
+                        health.unavailable();
+                    }
                     match batch {
                         Ok(claims) => {
                             backoff = self.config.poll_interval;
@@ -312,11 +340,15 @@ impl Scheduler {
                                 let span = info_span!("schedlock.run", id = %claim.job.id,
                                     handler = %claim.job.handler, retries = claim.job.retries,
                                     scheduled_at = %claim.job.scheduled_at);
+                                let shutdown = stop.child_token();
+                                let cancellation = shutdown.child_token();
                                 let delivery = Delivery {
                                     store: self.store.clone(),
                                     completions: completions.clone(),
                                     outbox: self.outbox.clone(),
-                                    cancellation: stop.child_token(),
+                                    shutdown,
+                                    cancellation,
+                                    grace: self.cancellation_grace,
                                 };
                                 workers.spawn(execute(
                                     delivery, self.config, self.resilience, self.metrics.clone(),
@@ -340,7 +372,7 @@ impl Scheduler {
                 }
             }
         }
-        self.health().set_ready(false);
+        self.health().draining();
         drop(completions);
         while let Some(result) = workers.join_next().await {
             collect(result, &mut failure);
@@ -356,9 +388,15 @@ fn collect(
     result: std::result::Result<Result<()>, tokio::task::JoinError>,
     failure: &mut Option<SchedError>,
 ) {
-    if let Err(err) = result.map_err(SchedError::store).and_then(|r| r) {
-        error!(%err, "worker lost ownership or failed to persist its result");
-        failure.get_or_insert(err);
+    match result.map_err(SchedError::store).and_then(|r| r) {
+        Ok(()) => {}
+        Err(SchedError::LeaseLost) => {
+            warn!("worker lost lease ownership");
+        }
+        Err(err) => {
+            error!(%err, "worker failed to persist its result");
+            failure.get_or_insert(err);
+        }
     }
 }
 
@@ -379,6 +417,10 @@ async fn persist(
 ) {
     let mut batch = Vec::new();
     while rx.recv_many(&mut batch, 128).await > 0 {
+        batch.retain(|(_, tx)| !tx.is_closed());
+        if batch.is_empty() {
+            continue;
+        }
         let leases: Vec<_> = batch.iter().map(|(lease, _)| *lease).collect();
         let result = tokio::time::timeout(timeout, store.complete_batch(&leases)).await;
         match result {
@@ -387,9 +429,20 @@ async fn persist(
                     let _ = tx.send(result);
                 }
             }
-            _ => {
-                // A dropped response becomes a retryable store error. Every
-                // retry carries the original token and rechecks expiry.
+            Ok(Ok(results)) => {
+                error!(
+                    expected = batch.len(),
+                    actual = results.len(),
+                    "complete_batch returned mismatched result count"
+                );
+                batch.clear();
+            }
+            Ok(Err(err)) => {
+                error!(%err, batch = batch.len(), "complete_batch failed");
+                batch.clear();
+            }
+            Err(_) => {
+                error!(batch = batch.len(), "complete_batch timed out");
                 batch.clear();
             }
         }
@@ -406,7 +459,9 @@ struct Delivery {
     store: Arc<dyn JobStore>,
     completions: Option<Sender>,
     outbox: Option<Outbox>,
+    shutdown: CancellationToken,
     cancellation: CancellationToken,
+    grace: Duration,
 }
 
 async fn execute(
@@ -414,7 +469,9 @@ async fn execute(
         store,
         completions,
         outbox,
+        shutdown,
         cancellation,
+        grace,
     }: Delivery,
     config: Config,
     limits: Resilience,
@@ -424,6 +481,7 @@ async fn execute(
     started: Instant,
 ) -> Result<()> {
     let _cancel = cancellation.clone().drop_guard();
+    let lease_lost = CancellationToken::new();
     let _active = metrics.start();
     let began = Instant::now();
     let mut timed_out = false;
@@ -439,36 +497,42 @@ async fn execute(
         let ctx = JobContext {
             job: claim.job,
             cancellation: cancellation.clone(),
+            shutdown,
+            lease_lost: lease_lost.clone(),
         };
         let dispatch = outbox.is_some();
         let run = async move {
-            tokio::time::timeout(limits.execution_timeout, async move {
-                if dispatch {
-                    return Ok(());
-                }
-                match handler {
-                    Some(handler) => handler(ctx).await,
-                    None => Err(JobError::Transient("unregistered handler".to_owned())),
-                }
-            })
-            .await
+            if dispatch {
+                return Ok(());
+            }
+            match handler {
+                Some(handler) => handler(ctx).await,
+                None => Err(JobError::Transient("unregistered handler".to_owned())),
+            }
         };
         #[cfg(feature = "opentelemetry")]
         let run = run.with_current_context();
         task.spawn(run.in_current_span());
+        let exec_deadline = began + limits.execution_timeout;
         let mut heartbeat = started + config.heartbeat_interval;
         let outcome = loop {
             tokio::select! {
                 biased;
-                _ = sleep_until(deadline) => return revoke(&cancellation,&mut task).await,
+                _ = sleep_until(deadline) => {
+                    return revoke(&lease_lost, &cancellation, &mut task, grace).await;
+                }
                 Some(outcome) = task.join_next() => break match outcome {
-                    Ok(Ok(result)) => result,
-                    Ok(Err(_)) => {
-                        timed_out = true;
-                        Err(JobError::Transient("execution timeout".to_owned()))
-                    }
+                    Ok(result) => result,
                     Err(_) => Err(JobError::Transient("handler panicked or was aborted".to_owned())),
                 },
+                _ = sleep_until(exec_deadline) => {
+                    timed_out = true;
+                    cancellation.cancel();
+                    let wait = grace.min(deadline.saturating_duration_since(Instant::now()));
+                    let _ = tokio::time::timeout(wait, task.join_next()).await;
+                    task.abort_all();
+                    break Err(JobError::Transient("execution timeout".to_owned()));
+                }
                 _ = sleep_until(heartbeat) => {
                     let sent = Instant::now();
                     let until = deadline.min(sent + limits.store_timeout);
@@ -476,10 +540,13 @@ async fn execute(
                         store.extend_lease(lease, config.lease_duration)).await;
                     match renewal {
                         Ok(Ok(())) => {
+                            metrics.store_recovered();
                             deadline = sent + config.lease_duration;
                             heartbeat = sent + config.heartbeat_interval;
                         }
-                        Ok(Err(SchedError::LeaseLost)) => return revoke(&cancellation,&mut task).await,
+                        Ok(Err(SchedError::LeaseLost)) => {
+                            return revoke(&lease_lost, &cancellation, &mut task, grace).await;
+                        }
                         _ => {
                             metrics.renew_error();
                             warn!("heartbeat failed");
@@ -500,44 +567,98 @@ async fn execute(
             if now >= deadline {
                 return Err(SchedError::LeaseLost);
             }
-            let write = async {
-                match &outcome {
-                    Ok(()) => {
-                        if let Some(outbox) = &outbox {
-                            outbox
-                                .store
-                                .dispatch(lease, &outbox.destination)
-                                .await
-                                .map(|_| ())
-                        } else if let Some(sender) = &completions {
-                            let (tx, rx) = tokio::sync::oneshot::channel();
-                            sender.send((lease, tx)).await.map_err(SchedError::store)?;
-                            rx.await.map_err(SchedError::store)?
-                        } else {
-                            store.complete_trigger(lease).await
-                        }
-                    }
-                    Err(JobError::Transient(message)) => {
-                        store.fail_trigger(lease, message.clone()).await
-                    }
-                    Err(JobError::Permanent(message)) => {
-                        store
-                            .update(lease, Update::Permanent(message.clone()))
+            let result = match &outcome {
+                Ok(()) => {
+                    if let Some(outbox) = &outbox {
+                        let write = outbox.store.dispatch(lease, &outbox.destination);
+                        tokio::time::timeout_at(deadline.min(now + limits.store_timeout), write)
                             .await
+                            .map_err(SchedError::store)
+                            .and_then(|r| r)
+                            .map(|_| ())
+                    } else if let Some(sender) = &completions {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        match tokio::time::timeout_at(
+                            deadline.min(now + limits.store_timeout),
+                            sender.send((lease, tx)),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => match tokio::time::timeout_at(deadline, rx).await {
+                                Ok(received) => received.map_err(SchedError::store).and_then(|r| r),
+                                Err(_) => return Err(SchedError::LeaseLost),
+                            },
+                            Ok(Err(err)) => Err(SchedError::store(err)),
+                            Err(err) => Err(SchedError::store(err)),
+                        }
+                    } else {
+                        let write = store.complete_trigger(lease);
+                        tokio::time::timeout_at(deadline.min(now + limits.store_timeout), write)
+                            .await
+                            .map_err(SchedError::store)
+                            .and_then(|r| r)
                     }
                 }
+                Err(JobError::Transient(message)) => {
+                    let write = store.fail_trigger(lease, message.clone());
+                    tokio::time::timeout_at(deadline.min(now + limits.store_timeout), write)
+                        .await
+                        .map_err(SchedError::store)
+                        .and_then(|r| r)
+                }
+                Err(JobError::Permanent(message)) => {
+                    let write = store.update(lease, Update::Permanent(message.clone()));
+                    tokio::time::timeout_at(deadline.min(now + limits.store_timeout), write)
+                        .await
+                        .map_err(SchedError::store)
+                        .and_then(|r| r)
+                }
             };
-            let result = tokio::time::timeout_at(deadline.min(now + limits.store_timeout), write)
-                .await
-                .map_err(SchedError::store)
-                .and_then(|r| r);
             match result {
                 Err(SchedError::Store(_)) => {
                     metrics.write_error();
-                    sleep_until(deadline.min(Instant::now() + Jitter::Equal.sample(delay))).await;
+                    let retry_at = Instant::now() + Jitter::Equal.sample(delay);
                     delay = (delay * 2).min(Duration::from_secs(1));
+                    sleep_until(deadline.min(heartbeat).min(retry_at)).await;
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(SchedError::LeaseLost);
+                    }
+                    if now >= heartbeat {
+                        let sent = now;
+                        let until = deadline.min(sent + limits.store_timeout);
+                        let renewal = tokio::time::timeout_at(
+                            until,
+                            store.extend_lease(lease, config.lease_duration),
+                        )
+                        .await;
+                        match renewal {
+                            Ok(Ok(())) => {
+                                metrics.store_recovered();
+                                deadline = sent + config.lease_duration;
+                                heartbeat = sent + config.heartbeat_interval;
+                            }
+                            Ok(Err(SchedError::LeaseLost)) => return Err(SchedError::LeaseLost),
+                            _ => {
+                                metrics.renew_error();
+                                warn!("heartbeat failed during final write retry");
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                let retry = config
+                                    .heartbeat_interval
+                                    .min(remaining / 2)
+                                    .max(Duration::from_millis(10));
+                                heartbeat = Instant::now() + Jitter::Equal.sample(retry);
+                                if Instant::now() < retry_at {
+                                    sleep_until(deadline.min(retry_at)).await;
+                                }
+                            }
+                        }
+                    }
                 }
                 other => {
+                    if other.is_ok() {
+                        metrics.store_recovered();
+                    }
                     success = other.is_ok() && outcome.is_ok();
                     return other;
                 }
@@ -568,11 +689,17 @@ async fn execute(
     result
 }
 
-async fn revoke<T: 'static>(cancel: &CancellationToken, handler: &mut JoinSet<T>) -> Result<()> {
+async fn revoke<T: 'static>(
+    lease_lost: &CancellationToken,
+    cancel: &CancellationToken,
+    handler: &mut JoinSet<T>,
+    grace: Duration,
+) -> Result<()> {
+    lease_lost.cancel();
     cancel.cancel();
     // Give cooperative handlers a bounded chance to observe revocation. Ignore
     // their result, then abort any remaining task. No stale write is attempted.
-    let _ = tokio::time::timeout(Duration::from_millis(10), handler.join_next()).await;
+    let _ = tokio::time::timeout(grace, handler.join_next()).await;
     handler.abort_all();
     Err(SchedError::LeaseLost)
 }
