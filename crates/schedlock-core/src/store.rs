@@ -290,12 +290,14 @@ struct MemoryData {
 }
 
 impl MemoryData {
-    fn log(&mut self, id: Uuid, event: Event) {
+    fn log(&mut self, id: Uuid, event: Event, record_history: bool) {
         if self.rows[&id].0.state == State::Completed {
             self.completed.insert(id, event.at);
         }
-        self.sequence += 1;
-        self.events.insert(self.sequence, (id, event));
+        if record_history {
+            self.sequence += 1;
+            self.events.insert(self.sequence, (id, event));
+        }
     }
 }
 
@@ -303,6 +305,7 @@ pub struct MemoryStore {
     data: Mutex<MemoryData>,
     clock: Box<dyn Fn() -> Timestamp + Send + Sync>,
     jitter: Jitter,
+    history: bool,
 }
 
 impl Default for MemoryStore {
@@ -320,12 +323,19 @@ impl MemoryStore {
             }),
             clock: Box::new(clock),
             jitter: Jitter::default(),
+            history: true,
         }
     }
 
     #[must_use]
     pub fn with_retry_jitter(mut self, jitter: Jitter) -> Self {
         self.jitter = jitter;
+        self
+    }
+
+    #[must_use]
+    pub fn with_history(mut self, enabled: bool) -> Self {
+        self.history = enabled;
         self
     }
 }
@@ -411,7 +421,7 @@ impl JobStore for MemoryStore {
             } else {
                 data.owners.remove(&id);
             }
-            data.log(id, event);
+            data.log(id, event, self.history);
         }
         Ok(claims)
     }
@@ -423,7 +433,7 @@ impl JobStore for MemoryStore {
             row.update_event(lease, truncate((self.clock)()), update, self.jitter)?
         {
             data.owners.remove(&lease.id);
-            data.log(lease.id, event);
+            data.log(lease.id, event, self.history);
         }
         Ok(())
     }
@@ -441,7 +451,7 @@ impl AdminStore for MemoryStore {
         if row.lease_id.is_none() {
             data.owners.remove(&id);
         }
-        data.log(id, event);
+        data.log(id, event, self.history);
         Ok(())
     }
 
@@ -620,7 +630,7 @@ impl OutboxStore for MemoryStore {
         data.insert_rows(destination, vec![delivery])?;
         data.rows.get_mut(&lease.id).unwrap().0 = row;
         data.owners.remove(&lease.id);
-        data.log(lease.id, event);
+        data.log(lease.id, event, self.history);
         Ok(id)
     }
 }

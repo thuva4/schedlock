@@ -67,7 +67,7 @@ The built-in migrator uses SQLx's migration history table. If the application
 already manages migrations, apply the [PostgreSQL migrations](crates/schedlock-postgres/migrations)
 or [MariaDB migrations](crates/schedlock-mariadb/migrations) in numerical
 order through that system and omit `migrate()`. Both backends export `SCHEMA`
-for a fresh database. Apply all missing migrations through 0004.
+for a fresh database. Apply all missing migrations through 0005.
 
 ## Run multiple pods
 
@@ -186,9 +186,13 @@ Use a transaction or a downstream idempotency key for that check.
 
 Use `Scheduler::with_resilience` to set the handler deadline, the deadline for
 individual store calls, and the maximum polling backoff. Call `metrics()`
-before starting the scheduler. Expose `metrics.prometheus()` through your
-service. Enable the `opentelemetry` feature to emit a span for each attempt
-through the application’s OpenTelemetry tracer provider.
+before starting the scheduler, or register multiple schedulers into a
+`MetricsRegistry` for a single labeled Prometheus endpoint. Expose
+`metrics.prometheus()` or `registry.prometheus()` through your service. Enable
+the `opentelemetry` feature to emit an attributed `schedlock.execute` span for
+each attempt through the application’s OpenTelemetry tracer provider. Call
+`.with_history(false)` on a store to skip `schedlock_history` writes at high
+scale.
 
 All three stores implement `AdminStore`. Pause or reschedule waiting work,
 cancel a live lease, and review history before replaying a dead letter.

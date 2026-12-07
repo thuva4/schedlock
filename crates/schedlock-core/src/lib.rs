@@ -12,7 +12,7 @@ pub use admin::*;
 pub use chrono::{DateTime, Utc};
 pub use cluster::*;
 pub use domain::*;
-pub use metrics::Metrics;
+pub use metrics::{Metrics, MetricsRegistry};
 pub use scheduler::*;
 pub use store::*;
 pub use tokio_util::sync::CancellationToken;
