@@ -68,8 +68,9 @@ Never assume that restoring scheduler state rolls back external effects.
    to reschedule. Use `insert_batch` for independent, uniquely identified jobs.
 6. Before calling `run`, clone `scheduler.health()` and serve its state through
    the application probes. Liveness covers polling, backoff and drain. Readiness
-   requires a successful poll and clears on a store failure or drain. A full
-   worker pool can remain ready. Track saturation with the active gauge.
+   requires a successful poll, clears on a store failure or drain, and recovers
+   on subsequent successful store operations even while worker slots are full.
+   Track saturation with the active gauge.
 7. Start a rolling update with compatible readers first. Revision 2 workers
    must also handle revision 1. Start submitting revision 2 jobs only when a
    compatible pool is ready. For rollback, stop producing revision 2 work and
@@ -121,22 +122,29 @@ acknowledgement semantics and consumer tests depend on the application.
 | `Resilience::max_poll_backoff` | 30 s | Maximum failed-poll delay, at least the normal poll interval |
 
 Size the pool for peak claims, renewals and completions across all replicas.
-Leave room for administrative and database maintenance connections. Keep the
+Leave room for administrative and database maintenance connections. `connect()`
+applies a 5-second acquire timeout and server-side statement, lock, and
+idle-transaction timeouts (`30s`, `5s`, `15s`); configure equivalent session
+timeouts when supplying a custom pool via `new(pool)`. Keep the
 heartbeat interval plus a slow store call well below the lease duration.
 A timeout applies separately to each attempt. Database calls made directly
 by the host need application deadlines.
 
 On polling errors the scheduler doubles the upper delay bound up to the cap
 and chooses a delay from the upper half of that range. Successful polls reset
-the bound. Final writes retry with the same lease token until the local lease
-deadline. A completion with an unknown outcome can return `LeaseLost` after a
-successful commit. Check history before taking action.
+the bound. Final writes retry with the same lease token and continue renewing
+the lease until completion or the local lease deadline. A completion with an
+unknown outcome can return `LeaseLost` after a successful commit. Check history
+before taking action.
 
 To shut down, cancel the replica's token and await `run`. The scheduler drains
 work already acquired, including a batch in progress. Allow time for handler
-timeouts and final writes. The first worker error is returned after draining.
-Monitor metrics during execution. A store outage triggers backoff. Invalid
-queue configuration stops the scheduler after draining. Blocking code or detached child tasks require host-level controls.
+timeouts, cancellation grace (`with_cancellation_grace`, 10 ms default) and final
+writes. Routine `LeaseLost` outcomes are logged and metered via
+`schedlock_lease_losses_total`; `run` returns the first non-lease-loss worker or
+persistence error after draining. Monitor metrics during execution. A store outage
+triggers backoff. Invalid queue configuration stops the scheduler after
+draining. Blocking code or detached child tasks require host-level controls.
 
 ## Manage jobs
 
@@ -234,10 +242,13 @@ The library does not install a global subscriber or send telemetry by itself.
 
 ## Database failover
 
-A database controller owns replication, fencing and promotion. SQLx reconnects
-through the configured writer endpoint when failed connections are replaced.
-Use an endpoint that closes old connections on promotion. If the connection
-URL changes, drain and recreate the pool and scheduler with the new URL.
+A database controller owns replication, fencing and promotion. MariaDB
+replication must use `binlog_format=ROW` because `SKIP LOCKED` and bounded
+`DELETE ... LIMIT` statements are unsafe under statement-based replication.
+SQLx reconnects through the configured writer endpoint when failed connections
+are replaced. Use an endpoint that closes old connections on promotion. If the
+connection URL changes, drain and recreate the pool and scheduler with the new
+URL.
 
 1. Stop writes to the former primary and confirm it cannot accept traffic.
 2. Check replication position and record any possible loss of recent commits.

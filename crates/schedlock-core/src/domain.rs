@@ -43,6 +43,8 @@ pub enum MisfirePolicy {
     CatchUpAll,
 }
 
+const MAX_RETRY_CAP: Duration = Duration::from_secs(10 * 365 * 86_400);
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RetryPolicy {
@@ -275,6 +277,7 @@ impl Trigger {
         if self.handler.trim().is_empty()
             || self.retry.max_retries > i32::MAX as u32
             || self.retry.base > self.retry.cap
+            || self.retry.cap > MAX_RETRY_CAP
         {
             return Err(SchedError::Invalid("invalid handler or retry settings"));
         }

@@ -147,29 +147,48 @@ pub trait ClusterStore: AdminStore {
     async fn owner(&self, id: Uuid) -> Result<Option<String>>;
 }
 
+const HEALTH_STOPPED: u8 = 0;
+const HEALTH_UNREADY: u8 = 1;
+const HEALTH_READY: u8 = 2;
+const HEALTH_DRAINING: u8 = 3;
+
 /// Lifecycle of one scheduler. A database outage affects readiness only.
 #[derive(Clone, Default)]
 pub struct Health(Arc<AtomicU8>);
 
 impl Health {
     pub fn is_live(&self) -> bool {
-        self.0.load(Ordering::Acquire) != 0
+        self.0.load(Ordering::Acquire) != HEALTH_STOPPED
     }
     pub fn is_ready(&self) -> bool {
-        self.0.load(Ordering::Acquire) == 2
+        self.0.load(Ordering::Acquire) == HEALTH_READY
     }
-    pub(crate) fn set_ready(&self, ready: bool) {
-        self.0.store(if ready { 2 } else { 1 }, Ordering::Release);
+    pub(crate) fn start(&self) {
+        self.0.store(HEALTH_UNREADY, Ordering::Release);
+    }
+    pub(crate) fn available(&self) {
+        let _ = self.0.compare_exchange(
+            HEALTH_UNREADY,
+            HEALTH_READY,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
     pub(crate) fn unavailable(&self) {
         // A cancelled worker may observe a store error after the scheduler exits.
-        let _ = self
-            .0
-            .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Acquire);
+        let _ = self.0.compare_exchange(
+            HEALTH_READY,
+            HEALTH_UNREADY,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+    pub(crate) fn draining(&self) {
+        self.0.store(HEALTH_DRAINING, Ordering::Release);
     }
 
     pub(crate) fn stopped(&self) {
-        self.0.store(0, Ordering::Release);
+        self.0.store(HEALTH_STOPPED, Ordering::Release);
     }
 }
 

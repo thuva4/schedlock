@@ -124,6 +124,15 @@ fn invalid_input() {
     assert!(Record::pending(Trigger::interval("tick", at(0), Duration::from_nanos(1))).is_err());
     assert!(Record::pending(Trigger::once(" ", at(0))).is_err());
     assert!(
+        Record::pending(
+            Trigger::once("tick", at(0)).with_retry(RetryPolicy::exponential(
+                Duration::from_secs(1),
+                Duration::from_secs(11 * 365 * 86_400),
+            ))
+        )
+        .is_err()
+    );
+    assert!(
         Scheduler::new(
             Arc::new(MemoryStore::default()),
             Config {
@@ -183,4 +192,24 @@ fn replay_restores_missing_legacy_successor() {
         row.apply(retry.lease, at(36), Update::Complete).unwrap();
         assert_eq!(row.scheduled_at, at(next));
     }
+}
+
+#[test]
+fn retry_overflow_dead_letters_instead_of_reclaim_loop() {
+    let near_max = Timestamp::from_timestamp(253_402_300_780, 0).unwrap(); // 9999-12-31T23:59:40Z
+    let trigger = Trigger::once("overflow", at(0)).with_retry(
+        RetryPolicy::exponential(Duration::from_secs(60), Duration::from_secs(60))
+            .with_max_retries(1),
+    );
+    let mut row = Record::pending(trigger).unwrap();
+    let claim = row.claim(near_max, TTL).unwrap().unwrap();
+    row.apply(claim.lease, near_max, Update::Fail("boom".into()))
+        .unwrap();
+    assert_eq!(row.state, State::DeadLetter);
+    assert!(row.lease_id.is_none());
+    assert!(row.locked_until.is_none());
+    assert_eq!(
+        row.last_error.as_deref(),
+        Some("retry backoff timestamp overflow: boom")
+    );
 }

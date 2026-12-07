@@ -70,6 +70,9 @@ impl Metrics {
         self.0.health.unavailable();
         self.0.errors.fetch_add(1, Relaxed);
     }
+    pub(crate) fn store_recovered(&self) {
+        self.0.health.available();
+    }
     pub(crate) fn lost(&self) {
         self.0.lost.fetch_add(1, Relaxed);
     }
