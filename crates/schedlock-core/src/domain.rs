@@ -199,7 +199,7 @@ pub struct Trigger {
 impl Trigger {
     pub fn new(handler: impl Into<String>, schedule: Schedule) -> Self {
         Self {
-            id: Uuid::new_v4(),
+            id: Uuid::now_v7(),
             handler: handler.into(),
             payload: JobPayload::Null,
             schedule,

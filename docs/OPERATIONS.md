@@ -23,7 +23,11 @@ Keep the same UUID and scheduled instant across retries and recovery.
    Budget time, disk space and locks for the table rewrite. Apply 0004 before
    starting this build. If 0003 workers remain active during the migration,
    backfill any completed rows with a null timestamp after those workers drain.
-   Use the current database time in UTC.
+   Use the current database time in UTC. Migration 0005 drops the legacy
+   `schedlock_expiry` index, adds partial/covering indexes for due claims, active
+   leases, and state filtering, and optimizes retention scans. On large tables,
+   schedule 0005 during a maintenance window or create the PostgreSQL indexes
+   `CONCURRENTLY` before recording the migration.
 5. Confirm that all existing IDs, states, payloads and due times remain intact.
    Run a canary one-shot and verify a Claimed event followed by Succeeded.
 6. Start the remaining replicas. Use a runtime role with SELECT, INSERT and
@@ -197,8 +201,14 @@ Never reuse purged IDs. Purging preserves history and unresolved dead letters.
 Review dead letters before replay or discard. Discard makes an unregistered
 row eligible for normal retention.
 
-History excludes heartbeat renewals, payloads and handler error text. Run
-`prune_history(cutoff)` with an approved UTC retention cutoff. Each call
+History excludes heartbeat renewals, payloads and handler error text. For
+high-throughput clusters where per-attempt history is unnecessary or too costly,
+call `.with_history(false)` on `PostgresStore`, `MariaDbStore`, or `MemoryStore`
+to skip writing `schedlock_history` rows on claim, completion, retry, and
+administration while preserving completed-row retention timestamps. When
+retaining history at high volume, consider time-partitioning `schedlock_history`
+by `recorded_at` and dropping expired partitions instead of deleting in batches.
+Run `prune_history(cutoff)` with an approved UTC retention cutoff. Each call
 deletes up to 1,000 older events. Repeat until the returned count is zero.
 History is operational data. Keep any required immutable audit trail separately.
 
@@ -206,13 +216,19 @@ History is operational data. Keep any required immutable audit trail separately.
 
 Clone `scheduler.metrics()` before calling `run`. Serve `metrics.prometheus()`
 with `Content-Type: text/plain; version=0.0.4` from an authenticated monitoring
-route. Use a distinct scrape target per scheduler. Counters reset on restart.
-The histogram measures attempt time including final writes. Failures include
-timeouts and lease losses. Do not add those counters to the failure total.
+route. When running multiple schedulers in one pod, register each `Metrics`
+handle in a `MetricsRegistry` and serve `registry.prometheus()`, which emits one
+`# TYPE` header per family with `queue` and `partition` labels. Counters reset
+on restart. `schedlock_execution_seconds` measures attempt time including final
+writes; `schedlock_start_lag_seconds` measures `scheduled_at`-to-start delay.
+Failures are broken down into `schedlock_transient_failures_total`,
+`schedlock_permanent_failures_total`, `schedlock_timeouts_total`,
+`schedlock_panics_total`, `schedlock_missing_handlers_total`, and lease/store
+errors. `schedlock_retries_total` counts attempts with `retries > 0`.
 Use `schedlock_poll_errors_total`, `schedlock_renew_errors_total` and
 `schedlock_write_errors_total` to distinguish failed operations. Divide
 `rate(schedlock_poll_microseconds_total[5m])` by `rate(schedlock_polls_total[5m])`
-for mean claim latency in microseconds, including pool and lock waits.
+for mean claim latency in microseconds (or use `schedlock_poll_seconds_total`).
 
 | Signal | First response |
 | --- | --- |
@@ -236,8 +252,11 @@ GROUP BY state;
 Enable the facade's `opentelemetry` feature and install an OpenTelemetry 0.31
 global tracer provider in the application before starting a scheduler.
 Configure the exporter there. The scheduler emits `schedlock.execute` spans
-with result status and `schedlock.timeout`, and propagates the context to
-handler futures. Flush and shut down the provider after draining workers.
+with `schedlock.job.id`, `schedlock.handler`, `schedlock.queue`,
+`schedlock.partition`, `schedlock.retries`, `schedlock.scheduled_at`,
+`schedlock.start_lag_ms`, `schedlock.timeout`, `schedlock.outcome`, and result
+status, and propagates the context to handler futures. Flush and shut down the
+provider after draining workers.
 The library does not install a global subscriber or send telemetry by itself.
 
 ## Database failover

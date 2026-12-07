@@ -212,4 +212,5 @@ fn retry_overflow_dead_letters_instead_of_reclaim_loop() {
         row.last_error.as_deref(),
         Some("retry backoff timestamp overflow: boom")
     );
+    assert_eq!(Trigger::once("v7", at(0)).id.get_version_num(), 7);
 }

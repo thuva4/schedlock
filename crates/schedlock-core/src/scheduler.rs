@@ -211,6 +211,7 @@ impl Scheduler {
 
     #[must_use]
     pub fn with_worker(mut self, worker: Worker) -> Self {
+        self.metrics.set_route(&worker.route);
         self.worker = worker;
         self
     }
@@ -286,6 +287,7 @@ impl Scheduler {
             ));
         }
         let _liveness = Running(self.metrics.health());
+        self.metrics.set_route(&self.worker.route);
         self.health().start();
         let mut writer = JoinSet::new();
         let completions = (self.batch && self.outbox.is_none()).then(|| {
@@ -346,6 +348,7 @@ impl Scheduler {
                                     store: self.store.clone(),
                                     completions: completions.clone(),
                                     outbox: self.outbox.clone(),
+                                    route: self.worker.route.clone(),
                                     shutdown,
                                     cancellation,
                                     grace: self.cancellation_grace,
@@ -459,6 +462,7 @@ struct Delivery {
     store: Arc<dyn JobStore>,
     completions: Option<Sender>,
     outbox: Option<Outbox>,
+    route: Route,
     shutdown: CancellationToken,
     cancellation: CancellationToken,
     grace: Duration,
@@ -469,6 +473,7 @@ async fn execute(
         store,
         completions,
         outbox,
+        route,
         shutdown,
         cancellation,
         grace,
@@ -482,10 +487,22 @@ async fn execute(
 ) -> Result<()> {
     let _cancel = cancellation.clone().drop_guard();
     let lease_lost = CancellationToken::new();
-    let _active = metrics.start();
+    let start_lag = Utc::now()
+        .signed_duration_since(claim.job.scheduled_at)
+        .to_std()
+        .unwrap_or_default();
+    let _active = metrics.start(claim.job.retries, start_lag);
     let began = Instant::now();
+    #[cfg(feature = "opentelemetry")]
+    let job_id = claim.job.id;
+    #[cfg(feature = "opentelemetry")]
+    let handler_name = claim.job.handler.clone();
+    #[cfg(feature = "opentelemetry")]
+    let job_retries = claim.job.retries;
+    #[cfg(feature = "opentelemetry")]
+    let scheduled_at = claim.job.scheduled_at;
+    let mut failure_kind = None;
     let mut timed_out = false;
-    let mut success = false;
     let work = async {
         let mut deadline = started + config.lease_duration;
         if Instant::now() >= deadline {
@@ -501,6 +518,7 @@ async fn execute(
             lease_lost: lease_lost.clone(),
         };
         let dispatch = outbox.is_some();
+        let has_handler = handler.is_some();
         let run = async move {
             if dispatch {
                 return Ok(());
@@ -522,11 +540,26 @@ async fn execute(
                     return revoke(&lease_lost, &cancellation, &mut task, grace).await;
                 }
                 Some(outcome) = task.join_next() => break match outcome {
-                    Ok(result) => result,
-                    Err(_) => Err(JobError::Transient("handler panicked or was aborted".to_owned())),
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(err)) => {
+                        failure_kind = Some(if !dispatch && !has_handler {
+                            metrics::OutcomeKind::MissingHandler
+                        } else {
+                            match &err {
+                                JobError::Transient(_) => metrics::OutcomeKind::Transient,
+                                JobError::Permanent(_) => metrics::OutcomeKind::Permanent,
+                            }
+                        });
+                        Err(err)
+                    }
+                    Err(_) => {
+                        failure_kind = Some(metrics::OutcomeKind::Panic);
+                        Err(JobError::Transient("handler panicked or was aborted".to_owned()))
+                    }
                 },
                 _ = sleep_until(exec_deadline) => {
                     timed_out = true;
+                    failure_kind = Some(metrics::OutcomeKind::Timeout);
                     cancellation.cancel();
                     let wait = grace.min(deadline.saturating_duration_since(Instant::now()));
                     let _ = tokio::time::timeout(wait, task.join_next()).await;
@@ -659,7 +692,6 @@ async fn execute(
                     if other.is_ok() {
                         metrics.store_recovered();
                     }
-                    success = other.is_ok() && outcome.is_ok();
                     return other;
                 }
             }
@@ -671,21 +703,55 @@ async fn execute(
     #[cfg(feature = "opentelemetry")]
     let work = work.with_context(context.clone());
     let result = work.await;
-    if matches!(result, Err(SchedError::LeaseLost)) {
-        metrics.lost();
-    }
-    metrics.finish(began.elapsed(), success, timed_out);
+    let outcome_kind = match &result {
+        Ok(()) => failure_kind.unwrap_or(metrics::OutcomeKind::Succeeded),
+        Err(SchedError::LeaseLost) => {
+            metrics.lost();
+            if timed_out {
+                metrics::OutcomeKind::Timeout
+            } else {
+                metrics::OutcomeKind::LeaseLost
+            }
+        }
+        Err(_) => {
+            if timed_out {
+                metrics::OutcomeKind::Timeout
+            } else {
+                metrics::OutcomeKind::StoreError
+            }
+        }
+    };
+    metrics.finish(began.elapsed(), outcome_kind);
     #[cfg(feature = "opentelemetry")]
     {
         let span = context.span();
+        span.set_attribute(KeyValue::new("schedlock.job.id", job_id.to_string()));
+        span.set_attribute(KeyValue::new("schedlock.handler", handler_name));
+        span.set_attribute(KeyValue::new("schedlock.queue", route.queue().to_owned()));
+        span.set_attribute(KeyValue::new(
+            "schedlock.partition",
+            i64::from(route.partition()),
+        ));
+        span.set_attribute(KeyValue::new("schedlock.retries", i64::from(job_retries)));
+        span.set_attribute(KeyValue::new(
+            "schedlock.scheduled_at",
+            scheduled_at.to_rfc3339(),
+        ));
+        span.set_attribute(KeyValue::new(
+            "schedlock.start_lag_ms",
+            start_lag.as_secs_f64() * 1000.0,
+        ));
         span.set_attribute(KeyValue::new("schedlock.timeout", timed_out));
-        span.set_status(if success {
+        span.set_attribute(KeyValue::new("schedlock.outcome", outcome_kind.as_str()));
+        span.set_status(if outcome_kind == metrics::OutcomeKind::Succeeded {
             Status::Ok
         } else {
             Status::error("execution failed")
         });
         span.end();
     }
+    #[cfg(not(feature = "opentelemetry"))]
+    let _ = route;
     result
 }
 
