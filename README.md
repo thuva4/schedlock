@@ -67,7 +67,7 @@ The built-in migrator uses SQLx's migration history table. If the application
 already manages migrations, apply the [PostgreSQL migrations](crates/schedlock-postgres/migrations)
 or [MariaDB migrations](crates/schedlock-mariadb/migrations) in numerical
 order through that system and omit `migrate()`. Both backends export `SCHEMA`
-for a fresh database. Apply all missing migrations through 0005.
+for a fresh database. Apply all missing migrations through 0006.
 
 ## Run multiple pods
 
@@ -115,6 +115,12 @@ Cron schedules start strictly after the supplied base. Five fields start with
 minutes and use Sunday 0 or 7. Seven fields add seconds at the start and a
 year at the end, with Sunday 1. Use weekday names to avoid ambiguity.
 The parser is Croner. Six fields and aliases such as `@daily` are rejected.
+
+Use `Trigger::with_priority(Priority::Critical | High | Normal | Low)` to
+prioritize due jobs within each partition. Trigger validation rejects handler
+names over 128 bytes or containing NUL bytes, and payloads over 1 MiB.
+Check `err.is_retryable()` to distinguish transient store/deadlock errors from
+permanent validation or duplicate errors.
 
 The default grace period is one second. Beyond that period, the policy
 determines how a new occurrence handles missed ticks.

@@ -12,6 +12,7 @@ schedlock-core.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 sqlx = { workspace = true, features = ["mysql"] }
+tokio.workspace = true
 
 [dev-dependencies]
 schedlock-core = { workspace = true, features = ["conformance"] }

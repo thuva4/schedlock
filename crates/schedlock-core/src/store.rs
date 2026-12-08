@@ -77,7 +77,7 @@ pub struct Claim {
     pub lease: Lease,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Update {
     Renew(Duration),
@@ -287,6 +287,7 @@ struct MemoryData {
     routes: HashMap<Uuid, Route>,
     owners: HashMap<Uuid, String>,
     completed: HashMap<Uuid, Timestamp>,
+    partitions: HashMap<(String, u16), (String, Uuid, Timestamp)>,
 }
 
 impl MemoryData {
@@ -396,12 +397,12 @@ impl JobStore for MemoryStore {
             .filter_map(|(row, _)| {
                 row.due_at()
                     .filter(|t| *t <= now)
-                    .map(|t| (t, row.trigger.id))
+                    .map(|t| (row.trigger.priority.rank(), t, row.trigger.id))
             })
             .collect();
         due.sort_unstable();
         let mut claims = Vec::new();
-        for (_, id) in due.into_iter().take(limit as usize) {
+        for (_, _, id) in due.into_iter().take(limit as usize) {
             let row = &mut data.rows.get_mut(&id).unwrap().0;
             let event = match row.claim_event(now, ttl) {
                 Ok((claim, event)) => {
@@ -632,5 +633,74 @@ impl OutboxStore for MemoryStore {
         data.owners.remove(&lease.id);
         data.log(lease.id, event, self.history);
         Ok(id)
+    }
+}
+
+#[async_trait]
+impl PartitionStore for MemoryStore {
+    async fn acquire_partitions(
+        &self,
+        queue: &str,
+        owner: &str,
+        partition_count: u16,
+        max_partitions: u16,
+        ttl: Duration,
+    ) -> Result<Vec<PartitionLease>> {
+        if partition_count == 0 || max_partitions == 0 {
+            return Err(SchedError::Invalid(
+                "partition_count and max_partitions must be positive",
+            ));
+        }
+        let mut data = self.data.lock().await;
+        if !data.queues.contains_key(queue) {
+            return Err(SchedError::Invalid("unknown queue"));
+        }
+        let now = truncate((self.clock)());
+        let expiry = add(now, ttl)?;
+        let existing: Vec<(u16, String, Uuid, Timestamp)> = data
+            .partitions
+            .iter()
+            .filter_map(|((q, part), (holder, token, until))| {
+                (q == queue).then_some((*part, holder.clone(), *token, *until))
+            })
+            .collect();
+        let (held, released) =
+            compute_partition_rebalance(&existing, owner, partition_count, max_partitions, now);
+        for part in released {
+            data.partitions.remove(&(queue.to_owned(), part));
+        }
+        let mut leases = Vec::with_capacity(held.len());
+        for (part, token) in held {
+            data.partitions
+                .insert((queue.to_owned(), part), (owner.to_owned(), token, expiry));
+            leases.push(PartitionLease {
+                queue: queue.to_owned(),
+                partition: part,
+                token,
+            });
+        }
+        Ok(leases)
+    }
+
+    async fn release_partitions(&self, queue: &str, owner: &str) -> Result<()> {
+        let mut data = self.data.lock().await;
+        data.partitions
+            .retain(|(q, _), (holder, _, _)| q != queue || holder != owner);
+        Ok(())
+    }
+
+    async fn active_partition_owners(&self, queue: &str) -> Result<Vec<String>> {
+        let data = self.data.lock().await;
+        let now = truncate((self.clock)());
+        let mut owners: Vec<String> = data
+            .partitions
+            .iter()
+            .filter_map(|((q, _), (holder, _, until))| {
+                (q == queue && *until > now).then_some(holder.clone())
+            })
+            .collect();
+        owners.sort();
+        owners.dedup();
+        Ok(owners)
     }
 }

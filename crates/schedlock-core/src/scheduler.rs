@@ -117,6 +117,12 @@ impl SchedulerBuilder {
 /// });
 /// # Ok::<(), SchedError>(())
 /// ```
+struct DynamicPartitions {
+    store: Arc<dyn PartitionStore>,
+    partition_count: u16,
+    max_partitions: u16,
+}
+
 pub struct Scheduler {
     store: Arc<dyn JobStore>,
     config: Config,
@@ -127,6 +133,8 @@ pub struct Scheduler {
     worker: Worker,
     batch: bool,
     outbox: Option<Outbox>,
+    wakeup: Option<Arc<dyn Wakeup>>,
+    dynamic_partitions: Option<DynamicPartitions>,
 }
 
 impl Scheduler {
@@ -161,6 +169,8 @@ impl Scheduler {
             worker: Worker::default(),
             batch: false,
             outbox: None,
+            wakeup: None,
+            dynamic_partitions: None,
         })
     }
 
@@ -222,6 +232,37 @@ impl Scheduler {
     pub fn with_completion_batching(mut self) -> Self {
         self.batch = true;
         self
+    }
+
+    /// Wake the idle polling loop immediately when notified.
+    #[must_use]
+    pub fn with_wakeup(mut self, wakeup: Arc<dyn Wakeup>) -> Self {
+        self.wakeup = Some(wakeup);
+        self
+    }
+
+    /// Automatically acquire and rebalance partitions `[0..partition_count)` across
+    /// active workers on `self.worker.route.queue()`.
+    ///
+    /// # Errors
+    /// Rejects zero partition counts or zero max partitions.
+    pub fn with_dynamic_partitions(
+        mut self,
+        store: Arc<dyn PartitionStore>,
+        partition_count: u16,
+        max_partitions: u16,
+    ) -> Result<Self> {
+        if partition_count == 0 || max_partitions == 0 {
+            return Err(SchedError::Invalid(
+                "partition_count and max_partitions must be positive",
+            ));
+        }
+        self.dynamic_partitions = Some(DynamicPartitions {
+            store,
+            partition_count,
+            max_partitions,
+        });
+        Ok(self)
     }
 
     pub fn health(&self) -> Health {
@@ -305,20 +346,117 @@ impl Scheduler {
         let mut backoff = self.config.poll_interval;
         let mut idle = Duration::ZERO;
         let cap = self.resilience.max_poll_backoff.max(backoff);
+        let mut owned_partitions: Vec<u16> = Vec::new();
+        let mut rr_cursor: usize = 0;
+        let mut next_rebalance = Instant::now();
         loop {
             let free = self.config.concurrency - workers.len() as u32;
+            let now = Instant::now();
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
                 Some(result) = workers.join_next(), if !workers.is_empty() => {
                     collect(result, &mut failure);
                 }
+                _ = sleep_until(next_rebalance), if self.dynamic_partitions.is_some() => {
+                    let dp = self.dynamic_partitions.as_ref().unwrap();
+                    let res = tokio::time::timeout(
+                        self.resilience.store_timeout,
+                        dp.store.acquire_partitions(
+                            self.worker.route.queue(),
+                            self.worker.name(),
+                            dp.partition_count,
+                            dp.max_partitions,
+                            self.config.lease_duration,
+                        ),
+                    )
+                    .await
+                    .map_err(SchedError::store)
+                    .and_then(|r| r);
+                    match res {
+                        Ok(leases) => {
+                            owned_partitions = leases.into_iter().map(|l| l.partition).collect();
+                            next_rebalance = Instant::now() + self.config.heartbeat_interval;
+                            if !owned_partitions.is_empty() && next_poll > Instant::now() {
+                                next_poll = Instant::now();
+                            }
+                        }
+                        Err(e @ SchedError::Invalid(_)) => {
+                            failure.get_or_insert(e);
+                            break;
+                        }
+                        Err(err) => {
+                            warn!(%err, "partition rebalance failed");
+                            next_rebalance =
+                                Instant::now() + Jitter::Equal.sample(self.config.heartbeat_interval);
+                        }
+                    }
+                }
+                _ = wait_wakeup(self.wakeup.as_deref()), if free > 0 && self.wakeup.is_some() && next_poll > now => {
+                    idle = Duration::ZERO;
+                    next_poll = Instant::now();
+                }
                 _ = sleep_until(next_poll), if free > 0 => {
                     if stop.is_cancelled() { break; }
                     let started = Instant::now();
-                    let batch = tokio::time::timeout(self.resilience.store_timeout,
-                        self.store.claim_for(&self.worker, free.min(512), self.config.lease_duration))
-                        .await.map_err(SchedError::store).and_then(|result| result);
+                    let batch = if self.dynamic_partitions.is_some() {
+                        if owned_partitions.is_empty() {
+                            Ok(Vec::new())
+                        } else {
+                            let mut remaining = free;
+                            let mut all_claims = Vec::new();
+                            let mut claim_err = None;
+                            let count = owned_partitions.len();
+                            for offset in 0..count {
+                                if remaining == 0 {
+                                    break;
+                                }
+                                let part = owned_partitions[(rr_cursor + offset) % count];
+                                let worker = Worker::new(
+                                    self.worker.name(),
+                                    Route::new(
+                                        self.worker.route.queue(),
+                                        part,
+                                        self.worker.route.revision(),
+                                    )?,
+                                )?;
+                                match tokio::time::timeout(
+                                    self.resilience.store_timeout,
+                                    self.store.claim_for(
+                                        &worker,
+                                        remaining.min(512),
+                                        self.config.lease_duration,
+                                    ),
+                                )
+                                .await
+                                .map_err(SchedError::store)
+                                .and_then(|result| result)
+                                {
+                                    Ok(claims) => {
+                                        remaining = remaining.saturating_sub(claims.len() as u32);
+                                        all_claims.extend(claims);
+                                    }
+                                    Err(err) => {
+                                        claim_err = Some(err);
+                                        break;
+                                    }
+                                }
+                            }
+                            rr_cursor = (rr_cursor + 1) % count;
+                            match claim_err {
+                                Some(err) => Err(err),
+                                None => Ok(all_claims),
+                            }
+                        }
+                    } else {
+                        tokio::time::timeout(
+                            self.resilience.store_timeout,
+                            self.store.claim_for(&self.worker, free.min(512), self.config.lease_duration),
+                        )
+                        .await
+                        .map_err(SchedError::store)
+                        .and_then(|result| result)
+                    };
                     self.metrics.poll(started.elapsed(),batch.is_err());
                     let health = self.health();
                     if stop.is_cancelled() {
@@ -376,6 +514,14 @@ impl Scheduler {
             }
         }
         self.health().draining();
+        if let Some(dp) = &self.dynamic_partitions {
+            let _ = tokio::time::timeout(
+                self.resilience.store_timeout,
+                dp.store
+                    .release_partitions(self.worker.route.queue(), self.worker.name()),
+            )
+            .await;
+        }
         drop(completions);
         while let Some(result) = workers.join_next().await {
             collect(result, &mut failure);
@@ -384,6 +530,14 @@ impl Scheduler {
             result.map_err(SchedError::store)?;
         }
         failure.map_or(Ok(()), Err)
+    }
+}
+
+async fn wait_wakeup(wakeup: Option<&dyn Wakeup>) {
+    if let Some(w) = wakeup {
+        w.notified().await;
+    } else {
+        std::future::pending::<()>().await;
     }
 }
 

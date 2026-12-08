@@ -272,3 +272,155 @@ impl Jitter {
         }
     }
 }
+
+/// Configuration for [`run_retention`] and [`run_retention_sweep`].
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct RetentionConfig {
+    pub interval: std::time::Duration,
+    pub completed_ttl: Option<std::time::Duration>,
+    pub history_ttl: Option<std::time::Duration>,
+    pub max_batches_per_sweep: u32,
+    pub store_timeout: std::time::Duration,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            interval: std::time::Duration::from_secs(300),
+            completed_ttl: Some(std::time::Duration::from_secs(7 * 86_400)),
+            history_ttl: Some(std::time::Duration::from_secs(30 * 86_400)),
+            max_batches_per_sweep: 100,
+            store_timeout: std::time::Duration::from_secs(5),
+        }
+    }
+}
+
+impl RetentionConfig {
+    #[must_use]
+    pub fn with_interval(mut self, interval: std::time::Duration) -> Self {
+        self.interval = interval;
+        self
+    }
+
+    #[must_use]
+    pub fn with_completed_ttl(mut self, ttl: Option<std::time::Duration>) -> Self {
+        self.completed_ttl = ttl;
+        self
+    }
+
+    #[must_use]
+    pub fn with_history_ttl(mut self, ttl: Option<std::time::Duration>) -> Self {
+        self.history_ttl = ttl;
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_batches_per_sweep(mut self, batches: u32) -> Self {
+        self.max_batches_per_sweep = batches;
+        self
+    }
+
+    #[must_use]
+    pub fn with_store_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.store_timeout = timeout;
+        self
+    }
+
+    fn validate(&self) -> Result<()> {
+        let now = tokio::time::Instant::now();
+        if self.interval.is_zero()
+            || now.checked_add(self.interval).is_none()
+            || self.store_timeout.is_zero()
+            || now.checked_add(self.store_timeout).is_none()
+            || self.max_batches_per_sweep == 0
+        {
+            return Err(SchedError::Invalid("invalid retention schedule settings"));
+        }
+        for ttl in [self.completed_ttl, self.history_ttl].into_iter().flatten() {
+            let delta = chrono::TimeDelta::from_std(ttl)
+                .map_err(|_| SchedError::Invalid("retention TTL overflow"))?;
+            if Utc::now().checked_sub_signed(delta).is_none() {
+                return Err(SchedError::Invalid("retention TTL overflow"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Counts removed during one [`run_retention_sweep`] pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RetentionReport {
+    pub triggers_purged: u64,
+    pub history_pruned: u64,
+}
+
+/// Execute one bounded retention pass across completed triggers and history events.
+///
+/// # Errors
+/// Rejects invalid configuration or store/timeout errors.
+pub async fn run_retention_sweep(
+    store: &dyn AdminStore,
+    config: &RetentionConfig,
+) -> Result<RetentionReport> {
+    config.validate()?;
+    let mut report = RetentionReport::default();
+    if let Some(ttl) = config.completed_ttl {
+        let delta = chrono::TimeDelta::from_std(ttl)
+            .map_err(|_| SchedError::Invalid("retention TTL overflow"))?;
+        let cutoff = domain::truncate(Utc::now() - delta);
+        for _ in 0..config.max_batches_per_sweep {
+            let deleted =
+                tokio::time::timeout(config.store_timeout, store.purge_completed_before(cutoff))
+                    .await
+                    .map_err(SchedError::store)??;
+            report.triggers_purged += deleted;
+            if deleted < 1000 {
+                break;
+            }
+        }
+    }
+    if let Some(ttl) = config.history_ttl {
+        let delta = chrono::TimeDelta::from_std(ttl)
+            .map_err(|_| SchedError::Invalid("retention TTL overflow"))?;
+        let cutoff = domain::truncate(Utc::now() - delta);
+        for _ in 0..config.max_batches_per_sweep {
+            let pruned = tokio::time::timeout(config.store_timeout, store.prune_history(cutoff))
+                .await
+                .map_err(SchedError::store)??;
+            report.history_pruned += pruned;
+            if pruned < 1000 {
+                break;
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Periodically run bounded retention sweeps until `stop` is cancelled.
+///
+/// # Errors
+/// Rejects invalid retention configuration before starting. Store errors during
+/// sweeps are logged and retried on the next jittered interval.
+pub async fn run_retention(
+    store: std::sync::Arc<dyn AdminStore>,
+    config: RetentionConfig,
+    stop: CancellationToken,
+) -> Result<()> {
+    config.validate()?;
+    loop {
+        let delay = Jitter::Equal.sample(config.interval);
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            _ = tokio::time::sleep(delay) => {}
+        }
+        if stop.is_cancelled() {
+            break;
+        }
+        if let Err(err) = run_retention_sweep(store.as_ref(), &config).await {
+            tracing::warn!(%err, "retention sweep failed");
+        }
+    }
+    Ok(())
+}
