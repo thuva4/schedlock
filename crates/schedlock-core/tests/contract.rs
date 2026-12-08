@@ -132,6 +132,18 @@ fn invalid_input() {
         )
         .is_err()
     );
+    assert!(Record::pending(Trigger::once("a".repeat(MAX_HANDLER_LEN + 1), at(0))).is_err());
+    assert!(Record::pending(Trigger::once("bad\0name", at(0))).is_err());
+    assert!(
+        Record::pending(
+            Trigger::once("big", at(0)).payload("x".repeat(DEFAULT_MAX_PAYLOAD_BYTES + 1)),
+        )
+        .is_err()
+    );
+    assert!(SchedError::store(std::io::Error::other("io")).is_retryable());
+    assert!(!SchedError::Invalid("bad").is_retryable());
+    assert!(!SchedError::LeaseLost.is_retryable());
+    assert!(!SchedError::Duplicate.is_retryable());
     assert!(
         Scheduler::new(
             Arc::new(MemoryStore::default()),

@@ -91,6 +91,7 @@ async fn cluster() {
     conformance::handler_errors(store.clone()).await;
     conformance::outbox(store.clone()).await;
     conformance::routing(store.clone()).await;
+    conformance::partitions_and_priority(store.clone()).await;
     conformance::retention(store.clone()).await;
     conformance::administration(store.clone()).await;
     conformance::clustered_claims(store.clone()).await;

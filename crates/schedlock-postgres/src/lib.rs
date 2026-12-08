@@ -4,15 +4,17 @@ use schedlock_core::*;
 use sqlx::{FromRow, Row as _};
 use sqlx::{
     PgConnection, PgPool,
-    postgres::{PgConnectOptions, PgPoolOptions},
+    postgres::{PgConnectOptions, PgListener, PgPoolOptions},
     types::Json,
 };
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     str::FromStr,
     sync::{Arc, RwLock},
     time::Duration,
 };
+use tokio::sync::Notify;
 
 pub use sqlx;
 
@@ -26,7 +28,9 @@ pub const SCHEMA: &str = concat!(
     "\n",
     include_str!("../migrations/0004_retention.sql"),
     "\n",
-    include_str!("../migrations/0005_indexes.sql")
+    include_str!("../migrations/0005_indexes.sql"),
+    "\n",
+    include_str!("../migrations/0006_scale.sql")
 );
 
 #[derive(Clone)]
@@ -34,6 +38,7 @@ pub struct PostgresStore {
     jitter: Jitter,
     pool: PgPool,
     history: bool,
+    notify: bool,
     queues: Arc<RwLock<HashMap<String, i64>>>,
 }
 
@@ -43,6 +48,7 @@ impl PostgresStore {
             pool,
             jitter: Jitter::default(),
             history: true,
+            notify: false,
             queues: Arc::new(RwLock::new(HashMap::from([("default".into(), 0)]))),
         }
     }
@@ -58,6 +64,26 @@ impl PostgresStore {
     pub fn with_history(mut self, enabled: bool) -> Self {
         self.history = enabled;
         self
+    }
+
+    /// Enable or disable PostgreSQL `NOTIFY` emissions after inserting triggers
+    /// for use with [`PostgresStore::wakeup`].
+    #[must_use]
+    pub fn with_wakeup_notifications(mut self, enabled: bool) -> Self {
+        self.notify = enabled;
+        self
+    }
+
+    /// Subscribe to PostgreSQL `LISTEN`/`NOTIFY` wakeups for `queue`.
+    ///
+    /// # Errors
+    /// Rejects invalid queue names.
+    pub fn wakeup(&self, queue: &str) -> Result<Arc<dyn Wakeup>> {
+        let _ = Route::new(queue, 0, 1)?;
+        Ok(Arc::new(PostgresWakeup::new(
+            self.pool.clone(),
+            wakeup_channel(queue),
+        )))
     }
 
     /// Connect with a 5-second pool acquisition timeout and server-side statement,
@@ -111,6 +137,118 @@ impl PostgresStore {
             .unwrap()
             .insert(queue.to_owned(), declared);
         Ok(declared)
+    }
+
+    async fn notify_queue(&self, queue: &str) {
+        if self.notify {
+            let _ = sqlx::query("SELECT pg_notify($1, '')")
+                .bind(wakeup_channel(queue))
+                .execute(&self.pool)
+                .await;
+        }
+    }
+}
+
+fn wakeup_channel(queue: &str) -> String {
+    let mut out = String::from("schedlock_wake_");
+    for b in queue.bytes().take(48) {
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            out.push(b as char);
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+/// Push [`Wakeup`] backed by PostgreSQL `LISTEN`/`NOTIFY`.
+pub struct PostgresWakeup {
+    notify: Arc<Notify>,
+    cancel: CancellationToken,
+}
+
+impl Drop for PostgresWakeup {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl PostgresWakeup {
+    fn new(pool: PgPool, channel: String) -> Self {
+        let notify = Arc::new(Notify::new());
+        let cancel = CancellationToken::new();
+        let bg_notify = notify.clone();
+        let bg_cancel = cancel.clone();
+        tokio::spawn(async move {
+            let mut backoff = Duration::from_millis(50);
+            loop {
+                if bg_cancel.is_cancelled() {
+                    break;
+                }
+                if let Ok(mut listener) = PgListener::connect_with(&pool).await
+                    && listener.listen(&channel).await.is_ok()
+                {
+                    backoff = Duration::from_millis(50);
+                    bg_notify.notify_waiters();
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = bg_cancel.cancelled() => return,
+                            res = listener.recv() => match res {
+                                Ok(_) => bg_notify.notify_waiters(),
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+                tokio::select! {
+                    biased;
+                    _ = bg_cancel.cancelled() => return,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(5));
+            }
+        });
+        Self { notify, cancel }
+    }
+}
+
+#[async_trait]
+impl Wakeup for PostgresWakeup {
+    async fn notified(&self) {
+        self.notify.notified().await;
+    }
+}
+
+fn is_transient_pg(err: &SchedError) -> bool {
+    let SchedError::Store(source) = err else {
+        return false;
+    };
+    source
+        .downcast_ref::<sqlx::Error>()
+        .and_then(|e| e.as_database_error())
+        .and_then(|db| db.code())
+        .is_some_and(|code| matches!(code.as_ref(), "40001" | "40P01" | "55P03"))
+}
+
+async fn retry_transient<T, F, Fut>(mut op: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let delays_ms = [10u64, 25];
+    let mut attempt = 0usize;
+    loop {
+        match op().await {
+            Ok(v) => return Ok(v),
+            Err(err) if attempt < delays_ms.len() && is_transient_pg(&err) => {
+                let cap = delays_ms[attempt];
+                let ms = (cap / 2) + (u64::from(Uuid::new_v4().as_bytes()[0]) % (cap / 2 + 1));
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
     }
 }
 
@@ -181,17 +319,37 @@ async fn write_locked(conn: &mut PgConnection, row: &Record) -> Result<()> {
 impl JobStore for PostgresStore {
     async fn insert(&self, trigger: Trigger) -> Result<()> {
         let row = Record::pending(trigger)?;
-        sqlx::query(
-            "INSERT INTO schedlock_triggers
-            (id, definition, state, scheduled_at, available_at) VALUES ($1, $2, 'Pending', $3, $4)",
-        )
-        .bind(row.trigger.id.to_string())
-        .bind(Json(&row.trigger))
-        .bind(row.scheduled_at)
-        .bind(row.available_at)
-        .execute(&self.pool)
-        .await
-        .map_err(insert_error)?;
+        retry_transient(|| async {
+            if row.trigger.priority == Priority::Normal {
+                sqlx::query(
+                    "INSERT INTO schedlock_triggers
+                    (id, definition, state, scheduled_at, available_at) VALUES ($1, $2, 'Pending', $3, $4)",
+                )
+                .bind(row.trigger.id.to_string())
+                .bind(Json(&row.trigger))
+                .bind(row.scheduled_at)
+                .bind(row.available_at)
+                .execute(&self.pool)
+                .await
+                .map_err(insert_error)?;
+            } else {
+                sqlx::query(
+                    "INSERT INTO schedlock_triggers
+                    (id, definition, state, scheduled_at, available_at, priority) VALUES ($1, $2, 'Pending', $3, $4, $5)",
+                )
+                .bind(row.trigger.id.to_string())
+                .bind(Json(&row.trigger))
+                .bind(row.scheduled_at)
+                .bind(row.available_at)
+                .bind(row.trigger.priority.rank())
+                .execute(&self.pool)
+                .await
+                .map_err(insert_error)?;
+            }
+            Ok(())
+        })
+        .await?;
+        self.notify_queue("default").await;
         Ok(())
     }
 
@@ -210,6 +368,25 @@ impl JobStore for PostgresStore {
     }
 
     async fn claim_for(&self, worker: &Worker, limit: u32, ttl: Duration) -> Result<Vec<Claim>> {
+        retry_transient(|| self.claim_for_once(worker, limit, ttl)).await
+    }
+
+    async fn update(&self, lease: Lease, update: Update) -> Result<()> {
+        retry_transient(|| self.update_once(lease, update.clone())).await
+    }
+
+    async fn complete_batch(&self, leases: &[Lease]) -> Result<Vec<Result<()>>> {
+        retry_transient(|| self.complete_batch_once(leases)).await
+    }
+}
+
+impl PostgresStore {
+    async fn claim_for_once(
+        &self,
+        worker: &Worker,
+        limit: u32,
+        ttl: Duration,
+    ) -> Result<Vec<Claim>> {
         let route = &worker.route;
         validate_claim(Utc::now(), ttl)?;
         let cap = self.queue_cap(route.queue()).await?;
@@ -255,8 +432,9 @@ impl JobStore for PostgresStore {
         let rows = if let Some(at) = pre_at {
             sqlx::query(
                 "SELECT *, $5::timestamptz AS _now FROM schedlock_triggers
-                WHERE queue_name=$1 AND partition_id=$2 AND min_revision<=$3 AND due_at<=$5
-                ORDER BY due_at, id LIMIT $4 FOR UPDATE SKIP LOCKED",
+                WHERE queue_name=$1 AND partition_id=$2 AND priority = ANY(ARRAY[0,1,2,3]::smallint[])
+                  AND min_revision<=$3 AND due_at<=$5
+                ORDER BY priority, due_at, id LIMIT $4 FOR UPDATE SKIP LOCKED",
             )
             .bind(route.queue())
             .bind(i32::from(route.partition()))
@@ -269,8 +447,9 @@ impl JobStore for PostgresStore {
         } else {
             sqlx::query(
                 "SELECT *, statement_timestamp() AS _now FROM schedlock_triggers
-                WHERE queue_name=$1 AND partition_id=$2 AND min_revision<=$3 AND due_at<=statement_timestamp()
-                ORDER BY due_at, id LIMIT $4 FOR UPDATE SKIP LOCKED",
+                WHERE queue_name=$1 AND partition_id=$2 AND priority = ANY(ARRAY[0,1,2,3]::smallint[])
+                  AND min_revision<=$3 AND due_at<=statement_timestamp()
+                ORDER BY priority, due_at, id LIMIT $4 FOR UPDATE SKIP LOCKED",
             )
             .bind(route.queue())
             .bind(i32::from(route.partition()))
@@ -336,7 +515,7 @@ impl JobStore for PostgresStore {
         Ok(claims)
     }
 
-    async fn update(&self, lease: Lease, update: Update) -> Result<()> {
+    async fn update_once(&self, lease: Lease, update: Update) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
         let raw = sqlx::query(
             "SELECT *, statement_timestamp() AS _now FROM schedlock_triggers WHERE id = $1 FOR UPDATE",
@@ -368,7 +547,7 @@ impl JobStore for PostgresStore {
         tx.commit().await.map_err(SchedError::store)
     }
 
-    async fn complete_batch(&self, leases: &[Lease]) -> Result<Vec<Result<()>>> {
+    async fn complete_batch_once(&self, leases: &[Lease]) -> Result<Vec<Result<()>>> {
         if leases.is_empty() {
             return Ok(Vec::new());
         }
@@ -443,6 +622,96 @@ async fn log_event(conn: &mut PgConnection, id: &str, event: &Event) -> Result<(
 #[async_trait]
 impl AdminStore for PostgresStore {
     async fn administer(&self, id: Uuid, command: Command) -> Result<()> {
+        retry_transient(|| self.administer_once(id, command.clone())).await
+    }
+
+    async fn list(
+        &self,
+        state: Option<State>,
+        after: Option<Uuid>,
+        limit: u32,
+    ) -> Result<Vec<Summary>> {
+        let after = after.map(|id| id.to_string()).unwrap_or_default();
+        let limit = i64::from(limit.min(1000));
+        let entries = if let Some(state) = state {
+            sqlx::query_as::<_, (String, String, String, Timestamp)>(
+                "SELECT id, state, control, scheduled_at FROM schedlock_triggers
+                 WHERE state = $1 AND id > $2 ORDER BY id LIMIT $3",
+            )
+            .bind(state.as_str())
+            .bind(&after)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(SchedError::store)?
+        } else {
+            sqlx::query_as::<_, (String, String, String, Timestamp)>(
+                "SELECT id, state, control, scheduled_at FROM schedlock_triggers
+                 WHERE id > $1 ORDER BY id LIMIT $2",
+            )
+            .bind(&after)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(SchedError::store)?
+        };
+        entries
+            .into_iter()
+            .map(|(id, state, control, scheduled_at)| {
+                Ok(Summary {
+                    id: id.parse().map_err(SchedError::store)?,
+                    state: state.parse()?,
+                    control: control.parse()?,
+                    scheduled_at,
+                })
+            })
+            .collect()
+    }
+
+    async fn history(&self, id: Uuid, after: i64, limit: u32) -> Result<Vec<HistoryEntry>> {
+        let entries = sqlx::query_as::<_, (i64, Json<Event>)>(
+            "SELECT seq, detail FROM schedlock_history WHERE trigger_id = $1 AND seq > $2 ORDER BY seq LIMIT $3")
+            .bind(id.to_string()).bind(after).bind(i64::from(limit.min(1000)))
+            .fetch_all(&self.pool).await.map_err(SchedError::store)?;
+        Ok(entries
+            .into_iter()
+            .map(|(sequence, Json(event))| HistoryEntry { sequence, event })
+            .collect())
+    }
+
+    async fn purge_completed_before(&self, before: Timestamp) -> Result<u64> {
+        retry_transient(|| async {
+            Ok(sqlx::query(
+                "DELETE FROM schedlock_triggers WHERE id IN (
+                    SELECT id FROM schedlock_triggers
+                    WHERE state='Completed' AND registration IS NULL AND completed_at < $1
+                    ORDER BY completed_at, id LIMIT 1000 FOR UPDATE SKIP LOCKED
+                )",
+            )
+            .bind(before)
+            .execute(&self.pool)
+            .await
+            .map_err(SchedError::store)?
+            .rows_affected())
+        })
+        .await
+    }
+
+    async fn prune_history(&self, before: Timestamp) -> Result<u64> {
+        retry_transient(|| async {
+            Ok(sqlx::query("DELETE FROM schedlock_history WHERE seq IN (SELECT seq FROM schedlock_history WHERE recorded_at < $1 ORDER BY recorded_at, seq LIMIT 1000)")
+                .bind(before)
+                .execute(&self.pool)
+                .await
+                .map_err(SchedError::store)?
+                .rows_affected())
+        })
+        .await
+    }
+}
+
+impl PostgresStore {
+    async fn administer_once(&self, id: Uuid, command: Command) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
         let key = id.to_string();
         let raw = sqlx::query(
@@ -514,79 +783,6 @@ impl AdminStore for PostgresStore {
             log_event(&mut tx, &key, &event).await?;
         }
         tx.commit().await.map_err(SchedError::store)
-    }
-
-    async fn list(
-        &self,
-        state: Option<State>,
-        after: Option<Uuid>,
-        limit: u32,
-    ) -> Result<Vec<Summary>> {
-        let after = after.map(|id| id.to_string()).unwrap_or_default();
-        let limit = i64::from(limit.min(1000));
-        let entries = if let Some(state) = state {
-            sqlx::query_as::<_, (String, String, String, Timestamp)>(
-                "SELECT id, state, control, scheduled_at FROM schedlock_triggers
-                 WHERE state = $1 AND id > $2 ORDER BY id LIMIT $3",
-            )
-            .bind(state.as_str())
-            .bind(&after)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(SchedError::store)?
-        } else {
-            sqlx::query_as::<_, (String, String, String, Timestamp)>(
-                "SELECT id, state, control, scheduled_at FROM schedlock_triggers
-                 WHERE id > $1 ORDER BY id LIMIT $2",
-            )
-            .bind(&after)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(SchedError::store)?
-        };
-        entries
-            .into_iter()
-            .map(|(id, state, control, scheduled_at)| {
-                Ok(Summary {
-                    id: id.parse().map_err(SchedError::store)?,
-                    state: state.parse()?,
-                    control: control.parse()?,
-                    scheduled_at,
-                })
-            })
-            .collect()
-    }
-
-    async fn history(&self, id: Uuid, after: i64, limit: u32) -> Result<Vec<HistoryEntry>> {
-        let entries = sqlx::query_as::<_, (i64, Json<Event>)>(
-            "SELECT seq, detail FROM schedlock_history WHERE trigger_id = $1 AND seq > $2 ORDER BY seq LIMIT $3")
-            .bind(id.to_string()).bind(after).bind(i64::from(limit.min(1000)))
-            .fetch_all(&self.pool).await.map_err(SchedError::store)?;
-        Ok(entries
-            .into_iter()
-            .map(|(sequence, Json(event))| HistoryEntry { sequence, event })
-            .collect())
-    }
-
-    async fn purge_completed_before(&self, before: Timestamp) -> Result<u64> {
-        Ok(sqlx::query(
-            "DELETE FROM schedlock_triggers WHERE id IN (
-                SELECT id FROM schedlock_triggers
-                WHERE state='Completed' AND registration IS NULL AND completed_at < $1
-                ORDER BY completed_at, id LIMIT 1000 FOR UPDATE SKIP LOCKED
-            )",
-        )
-        .bind(before)
-        .execute(&self.pool)
-        .await
-        .map_err(SchedError::store)?
-        .rows_affected())
-    }
-
-    async fn prune_history(&self, before: Timestamp) -> Result<u64> {
-        Ok(sqlx::query("DELETE FROM schedlock_history WHERE seq IN (SELECT seq FROM schedlock_history WHERE recorded_at < $1 ORDER BY recorded_at, seq LIMIT 1000)").bind(before).execute(&self.pool).await.map_err(SchedError::store)?.rows_affected())
     }
 }
 
@@ -719,22 +915,28 @@ impl ClusterStore for PostgresStore {
         {
             return Uuid::parse_str(&id).map_err(SchedError::store);
         }
-        let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
-        sqlx::query("INSERT INTO schedlock_triggers
-             (id,definition,state,scheduled_at,available_at,queue_name,partition_id,min_revision,registration)
-             VALUES ($1,$2,'Pending',$3,$4,$5,$6,$7,$8) ON CONFLICT (registration) DO NOTHING")
-            .bind(r.trigger.id.to_string()).bind(Json(&r.trigger)).bind(r.scheduled_at).bind(r.available_at)
-            .bind(route.queue()).bind(i32::from(route.partition())).bind(i32::from(route.revision()))
-            .bind(key.as_str()).execute(&mut *tx).await.map_err(insert_error)?;
-        let id: String =
-            sqlx::query_scalar("SELECT id FROM schedlock_triggers WHERE registration=$1")
-                .bind(key.as_str())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(SchedError::store)?
-                .ok_or(SchedError::Duplicate)?;
-        tx.commit().await.map_err(SchedError::store)?;
-        Uuid::parse_str(&id).map_err(SchedError::store)
+        let id = retry_transient(|| async {
+            let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
+            sqlx::query("INSERT INTO schedlock_triggers
+                 (id,definition,state,scheduled_at,available_at,queue_name,partition_id,min_revision,registration,priority)
+                 VALUES ($1,$2,'Pending',$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (registration) DO NOTHING")
+                .bind(r.trigger.id.to_string()).bind(Json(&r.trigger)).bind(r.scheduled_at).bind(r.available_at)
+                .bind(route.queue()).bind(i32::from(route.partition())).bind(i32::from(route.revision()))
+                .bind(key.as_str()).bind(r.trigger.priority.rank())
+                .execute(&mut *tx).await.map_err(insert_error)?;
+            let id: String =
+                sqlx::query_scalar("SELECT id FROM schedlock_triggers WHERE registration=$1")
+                    .bind(key.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(SchedError::store)?
+                    .ok_or(SchedError::Duplicate)?;
+            tx.commit().await.map_err(SchedError::store)?;
+            Uuid::parse_str(&id).map_err(SchedError::store)
+        })
+        .await?;
+        self.notify_queue(route.queue()).await;
+        Ok(id)
     }
 
     async fn insert_batch(&self, route: &Route, triggers: Vec<Trigger>) -> Result<()> {
@@ -742,9 +944,14 @@ impl ClusterStore for PostgresStore {
             .into_iter()
             .map(Record::pending)
             .collect::<Result<Vec<_>>>()?;
-        let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
-        insert_rows(&mut tx, route, &rows).await?;
-        tx.commit().await.map_err(SchedError::store)
+        retry_transient(|| async {
+            let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
+            insert_rows(&mut tx, route, &rows).await?;
+            tx.commit().await.map_err(SchedError::store)
+        })
+        .await?;
+        self.notify_queue(route.queue()).await;
+        Ok(())
     }
 
     async fn owner(&self, id: Uuid) -> Result<Option<String>> {
@@ -772,7 +979,7 @@ fn insert_error(e: sqlx::Error) -> SchedError {
 async fn insert_rows(conn: &mut PgConnection, route: &Route, rows: &[Record]) -> Result<()> {
     for chunk in rows.chunks(512) {
         let mut q = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-            "INSERT INTO schedlock_triggers (id,definition,state,scheduled_at,available_at,queue_name,partition_id,min_revision) ",
+            "INSERT INTO schedlock_triggers (id,definition,state,scheduled_at,available_at,queue_name,partition_id,min_revision,priority) ",
         );
         q.push_values(chunk, |mut b, r| {
             b.push_bind(r.trigger.id.to_string())
@@ -782,7 +989,8 @@ async fn insert_rows(conn: &mut PgConnection, route: &Route, rows: &[Record]) ->
                 .push_bind(r.available_at)
                 .push_bind(route.queue())
                 .push_bind(i32::from(route.partition()))
-                .push_bind(i32::from(route.revision()));
+                .push_bind(i32::from(route.revision()))
+                .push_bind(r.trigger.priority.rank());
         });
         q.build()
             .persistent(false)
@@ -797,29 +1005,153 @@ async fn insert_rows(conn: &mut PgConnection, route: &Route, rows: &[Record]) ->
 #[async_trait]
 impl OutboxStore for PostgresStore {
     async fn dispatch(&self, lease: Lease, destination: &Route) -> Result<Uuid> {
-        let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
-        let key = lease.id.to_string();
-        let raw = sqlx::query(
-            "SELECT *, statement_timestamp() AS _now FROM schedlock_triggers WHERE id=$1 FOR UPDATE",
-        )
-        .bind(&key)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(SchedError::store)?
-        .ok_or(SchedError::LeaseLost)?;
-        let at: Timestamp = raw.try_get("_now").map_err(SchedError::store)?;
-        let mut source = Record::try_from(Row::from_row(&raw).map_err(SchedError::store)?)?;
-        let delivery = Record::pending(source.delivery())?;
-        let id = delivery.trigger.id;
-        let event = source
-            .update_event(lease, at, Update::Complete, self.jitter)?
+        let id = retry_transient(|| async {
+            let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
+            let key = lease.id.to_string();
+            let raw = sqlx::query(
+                "SELECT *, statement_timestamp() AS _now FROM schedlock_triggers WHERE id=$1 FOR UPDATE",
+            )
+            .bind(&key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(SchedError::store)?
             .ok_or(SchedError::LeaseLost)?;
-        insert_rows(&mut tx, destination, &[delivery]).await?;
-        write_locked(&mut tx, &source).await?;
-        if self.history {
-            log_event(&mut tx, &key, &event).await?;
-        }
-        tx.commit().await.map_err(SchedError::store)?;
+            let at: Timestamp = raw.try_get("_now").map_err(SchedError::store)?;
+            let mut source = Record::try_from(Row::from_row(&raw).map_err(SchedError::store)?)?;
+            let delivery = Record::pending(source.delivery())?;
+            let id = delivery.trigger.id;
+            let event = source
+                .update_event(lease, at, Update::Complete, self.jitter)?
+                .ok_or(SchedError::LeaseLost)?;
+            insert_rows(&mut tx, destination, &[delivery]).await?;
+            write_locked(&mut tx, &source).await?;
+            if self.history {
+                log_event(&mut tx, &key, &event).await?;
+            }
+            tx.commit().await.map_err(SchedError::store)?;
+            Ok(id)
+        })
+        .await?;
+        self.notify_queue(destination.queue()).await;
         Ok(id)
+    }
+}
+
+#[async_trait]
+impl PartitionStore for PostgresStore {
+    async fn acquire_partitions(
+        &self,
+        queue: &str,
+        owner: &str,
+        partition_count: u16,
+        max_partitions: u16,
+        ttl: Duration,
+    ) -> Result<Vec<PartitionLease>> {
+        if partition_count == 0 || max_partitions == 0 {
+            return Err(SchedError::Invalid(
+                "partition_count and max_partitions must be positive",
+            ));
+        }
+        let ttl_us = i64::try_from(ttl.as_micros())
+            .map_err(|_| SchedError::Invalid("duration too large"))?;
+        retry_transient(|| async {
+            let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
+            let at: Timestamp = sqlx::query_scalar(
+                "SELECT statement_timestamp() FROM schedlock_queues WHERE name=$1 FOR NO KEY UPDATE",
+            )
+            .bind(queue)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(SchedError::store)?
+            .ok_or(SchedError::Invalid("unknown queue"))?;
+            validate_claim(at, ttl)?;
+            let expiry = at + chrono::TimeDelta::microseconds(ttl_us);
+            let rows = sqlx::query_as::<_, (i32, String, String, Timestamp)>(
+                "SELECT partition_id, owner, lease_token, locked_until
+                 FROM schedlock_partitions WHERE queue_name=$1 FOR UPDATE",
+            )
+            .bind(queue)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(SchedError::store)?;
+            let mut existing = Vec::with_capacity(rows.len());
+            for (part, holder, token_str, until) in rows {
+                let part = u16::try_from(part)
+                    .map_err(|_| SchedError::Invalid("partition_id out of range"))?;
+                let token = Uuid::parse_str(&token_str).map_err(SchedError::store)?;
+                existing.push((part, holder, token, until));
+            }
+            let (held, released) =
+                compute_partition_rebalance(&existing, owner, partition_count, max_partitions, at);
+            if !released.is_empty() {
+                let released_ids: Vec<i32> = released.into_iter().map(i32::from).collect();
+                sqlx::query(
+                    "DELETE FROM schedlock_partitions WHERE queue_name=$1 AND partition_id = ANY($2::int4[])",
+                )
+                .bind(queue)
+                .bind(&released_ids)
+                .execute(&mut *tx)
+                .await
+                .map_err(SchedError::store)?;
+            }
+            let mut leases = Vec::with_capacity(held.len());
+            if !held.is_empty() {
+                let mut part_ids = Vec::with_capacity(held.len());
+                let mut tokens = Vec::with_capacity(held.len());
+                for (part, token) in held {
+                    part_ids.push(i32::from(part));
+                    tokens.push(token.to_string());
+                    leases.push(PartitionLease {
+                        queue: queue.to_owned(),
+                        partition: part,
+                        token,
+                    });
+                }
+                sqlx::query(
+                    "INSERT INTO schedlock_partitions (queue_name, partition_id, owner, lease_token, locked_until)
+                     SELECT $1, u.partition_id, $2, u.lease_token, $3
+                     FROM UNNEST($4::int4[], $5::varchar[]) AS u(partition_id, lease_token)
+                     ON CONFLICT (queue_name, partition_id) DO UPDATE SET
+                         owner = excluded.owner,
+                         lease_token = excluded.lease_token,
+                         locked_until = excluded.locked_until",
+                )
+                .bind(queue)
+                .bind(owner)
+                .bind(expiry)
+                .bind(&part_ids)
+                .bind(&tokens)
+                .execute(&mut *tx)
+                .await
+                .map_err(SchedError::store)?;
+            }
+            tx.commit().await.map_err(SchedError::store)?;
+            Ok(leases)
+        })
+        .await
+    }
+
+    async fn release_partitions(&self, queue: &str, owner: &str) -> Result<()> {
+        retry_transient(|| async {
+            sqlx::query("DELETE FROM schedlock_partitions WHERE queue_name=$1 AND owner=$2")
+                .bind(queue)
+                .bind(owner)
+                .execute(&self.pool)
+                .await
+                .map_err(SchedError::store)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn active_partition_owners(&self, queue: &str) -> Result<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT DISTINCT owner FROM schedlock_partitions
+             WHERE queue_name=$1 AND locked_until > statement_timestamp() ORDER BY owner",
+        )
+        .bind(queue)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(SchedError::store)
     }
 }

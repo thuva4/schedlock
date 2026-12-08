@@ -211,6 +211,174 @@ impl Record {
             serde_json::json!({"trigger_id":self.trigger.id,"payload":self.trigger.payload}),
         );
         message.retry = self.trigger.retry.clone();
+        message.priority = self.trigger.priority;
         message
+    }
+}
+
+/// Active lease on a single queue partition held by a worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionLease {
+    pub queue: String,
+    pub partition: u16,
+    pub token: Uuid,
+}
+
+/// Dynamic partition leasing and rebalancing across workers.
+#[async_trait]
+pub trait PartitionStore: ClusterStore {
+    /// Acquire or renew a fair share of partitions `[0..partition_count)` for `owner`,
+    /// capped at `max_partitions`.
+    ///
+    /// # Errors
+    /// Rejects unknown queues, invalid partition counts, or store errors.
+    async fn acquire_partitions(
+        &self,
+        queue: &str,
+        owner: &str,
+        partition_count: u16,
+        max_partitions: u16,
+        ttl: std::time::Duration,
+    ) -> Result<Vec<PartitionLease>>;
+
+    /// Release all partitions currently held by `owner` on `queue`.
+    ///
+    /// # Errors
+    /// Returns a store error if the release fails.
+    async fn release_partitions(&self, queue: &str, owner: &str) -> Result<()>;
+
+    /// List active owners holding unexpired partition leases on `queue`.
+    ///
+    /// # Errors
+    /// Returns a store error if reading leases fails.
+    async fn active_partition_owners(&self, queue: &str) -> Result<Vec<String>>;
+}
+
+/// Pure fair-share partition rebalance algorithm shared across backends.
+/// Returns `(held_with_tokens, released_by_owner)`.
+#[doc(hidden)]
+pub fn compute_partition_rebalance(
+    existing: &[(u16, String, Uuid, Timestamp)],
+    owner: &str,
+    partition_count: u16,
+    max_partitions: u16,
+    now: Timestamp,
+) -> (Vec<(u16, Uuid)>, Vec<u16>) {
+    use std::collections::{BTreeMap, HashMap};
+
+    let max_cap = max_partitions.min(partition_count) as usize;
+    let mut active_by_part: BTreeMap<u16, (String, Uuid)> = BTreeMap::new();
+    let mut by_owner: HashMap<String, Vec<u16>> = HashMap::new();
+    let mut originally_mine = Vec::new();
+
+    for &(part, ref holder, token, locked_until) in existing {
+        if part >= partition_count {
+            continue;
+        }
+        if holder == owner {
+            originally_mine.push(part);
+        }
+        if locked_until > now {
+            active_by_part.insert(part, (holder.clone(), token));
+            by_owner.entry(holder.clone()).or_default().push(part);
+        }
+    }
+    for parts in by_owner.values_mut() {
+        parts.sort_unstable();
+    }
+
+    let mut my_parts: Vec<(u16, Uuid)> = by_owner
+        .remove(owner)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|part| {
+            let (_, token) = active_by_part.remove(&part).unwrap();
+            (part, token)
+        })
+        .collect();
+    if my_parts.len() > max_cap {
+        my_parts.truncate(max_cap);
+    }
+
+    let total_owners = by_owner.len() + 1;
+    let min_share = ((partition_count as usize) / total_owners).min(max_cap);
+    let fair_share = (partition_count as usize)
+        .div_ceil(total_owners)
+        .min(max_cap);
+
+    // Claim free or expired partitions up to fair_share.
+    for part in 0..partition_count {
+        if my_parts.len() >= fair_share {
+            break;
+        }
+        if !active_by_part.contains_key(&part) && !my_parts.iter().any(|(p, _)| *p == part) {
+            my_parts.push((part, Uuid::new_v4()));
+        }
+    }
+
+    // Steal from overloaded owners if still under fair_share / min_share.
+    let mut others: Vec<(String, Vec<u16>)> = by_owner.into_iter().collect();
+    others.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+
+    for threshold in [fair_share, min_share] {
+        let target = if threshold == fair_share {
+            fair_share
+        } else {
+            min_share
+        };
+        while my_parts.len() < target {
+            let mut stole = false;
+            others.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+            for (_, parts) in &mut others {
+                if parts.len() > threshold
+                    && let Some(part) = parts.pop()
+                {
+                    my_parts.push((part, Uuid::new_v4()));
+                    stole = true;
+                    break;
+                }
+            }
+            if !stole {
+                break;
+            }
+        }
+    }
+
+    my_parts.sort_unstable_by_key(|(part, _)| *part);
+    let released = originally_mine
+        .into_iter()
+        .filter(|part| !my_parts.iter().any(|(p, _)| p == part))
+        .collect();
+    (my_parts, released)
+}
+
+/// Optional push wakeup source to interrupt idle polling immediately when new jobs arrive.
+#[async_trait]
+pub trait Wakeup: Send + Sync + 'static {
+    async fn notified(&self);
+}
+
+/// In-process [`Wakeup`] backed by `tokio::sync::Notify`.
+#[derive(Clone, Default)]
+pub struct ChannelWakeup(Arc<tokio::sync::Notify>);
+
+impl ChannelWakeup {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn notify_one(&self) {
+        self.0.notify_one();
+    }
+
+    pub fn notify_waiters(&self) {
+        self.0.notify_waiters();
+    }
+}
+
+#[async_trait]
+impl Wakeup for ChannelWakeup {
+    async fn notified(&self) {
+        self.0.notified().await;
     }
 }

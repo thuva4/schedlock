@@ -25,9 +25,19 @@ Keep the same UUID and scheduled instant across retries and recovery.
    backfill any completed rows with a null timestamp after those workers drain.
    Use the current database time in UTC. Migration 0005 drops the legacy
    `schedlock_expiry` index, adds partial/covering indexes for due claims, active
-   leases, and state filtering, and optimizes retention scans. On large tables,
-   schedule 0005 during a maintenance window or create the PostgreSQL indexes
-   `CONCURRENTLY` before recording the migration.
+   leases, and state filtering, and optimizes retention scans. Migration 0006
+   adds the `priority` column (`SMALLINT DEFAULT 2`), updates `schedlock_due` to
+   order by `(queue_name, partition_id, priority, due_at, id)`, and creates
+   `schedlock_partitions` for dynamic partition leasing.
+
+   **Zero-downtime migrations on large databases.** On PostgreSQL, avoid long
+   `ACCESS EXCLUSIVE` index locks by running `CREATE INDEX CONCURRENTLY` (e.g.
+   building `schedlock_due_v2` concurrently and swapping/dropping the old index),
+   and backfill large columns in bounded primary-key batches before adding
+   constraints `NOT VALID` + `VALIDATE CONSTRAINT`. On MariaDB 10.6+, add
+   nullable or constant-default columns with `ALGORITHM=INSTANT` where supported
+   and add secondary indexes with `ALGORITHM=INPLACE, LOCK=NONE`. Always verify
+   the schema matches the migrations before recording SQLx migration history.
 5. Confirm that all existing IDs, states, payloads and due times remain intact.
    Run a canary one-shot and verify a Claimed event followed by Succeeded.
 6. Start the remaining replicas. Use a runtime role with SELECT, INSERT and
@@ -60,11 +70,19 @@ Never assume that restoring scheduler state rolls back external effects.
    Set its maximum active leases to zero for unlimited access. A conflicting
    declaration fails. To change policy, provision a new queue and drain the old
    queue. Use `Config::concurrency` to limit each scheduler separately.
-4. Assign each job to a stable partition. Run at least two compatible consumers
-   per partition in separate failure domains. Each scheduler consumes one
-   partition. Limited queues serialize admission across all partitions. A cap
-   bounds live leases. A stale process can still perform external work after
-   losing its lease, so deduplicate each effect.
+4. Assign each job to a stable partition (`0..partition_count`). For static
+   routing, run at least two compatible consumers per partition in separate
+   failure domains. For elastic worker pools, call
+   `scheduler.with_dynamic_partitions(store, partition_count, max_partitions)?`
+   so replicas automatically acquire, renew, and rebalance partition leases
+   through `schedlock_partitions`, and release them cleanly on shutdown.
+   Limited queues serialize admission across all partitions. A cap bounds live
+   leases. A stale process can still perform external work after losing its
+   lease, so deduplicate each effect.
+   To minimize idle polling latency without increasing database QPS, attach a
+   push `Wakeup` source via `scheduler.with_wakeup(wakeup)` (for PostgreSQL,
+   enable `PostgresStore::with_wakeup_notifications(true)` and pass
+   `store.wakeup(queue)?`).
 5. Use `ScheduleKey::new(namespace, job, trigger)` for shared schedules.
    The names are case-sensitive. The first valid registration owns the key,
    including its route and definition. Repeated calls return its ID. Check the
@@ -210,6 +228,9 @@ retaining history at high volume, consider time-partitioning `schedlock_history`
 by `recorded_at` and dropping expired partitions instead of deleting in batches.
 Run `prune_history(cutoff)` with an approved UTC retention cutoff. Each call
 deletes up to 1,000 older events. Repeat until the returned count is zero.
+Alternatively, spawn `run_retention(store, RetentionConfig::default(), stop)`
+in a service task to execute bounded `purge_completed_before` and
+`prune_history` sweeps periodically on a jittered interval.
 History is operational data. Keep any required immutable audit trail separately.
 
 ## Observe and respond

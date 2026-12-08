@@ -842,3 +842,78 @@ pub async fn retention(store: Arc<dyn ClusterStore>) {
     store.administer(leased.id, Command::Cancel).await.unwrap();
     assert_eq!(store.purge_completed_before(cutoff).await.unwrap(), 2);
 }
+
+/// Verify priority claim ordering and dynamic partition acquisition, rebalancing, and release.
+///
+/// # Panics
+/// Panics on out-of-order priority claims or overlapping/missing partition leases.
+pub async fn partitions_and_priority(store: Arc<dyn PartitionStore>) {
+    let route = Route::new("prio", 0, 1).unwrap();
+    store.declare_queue(&route, 0).await.unwrap();
+    let due = Utc::now() - chrono::Duration::seconds(10);
+    let low = Trigger::once("prio", due).with_priority(Priority::Low);
+    let normal = Trigger::once("prio", due).with_priority(Priority::Normal);
+    let high = Trigger::once("prio", due).with_priority(Priority::High);
+    let critical = Trigger::once("prio", due).with_priority(Priority::Critical);
+    let expected = [critical.id, high.id, normal.id, low.id];
+    store
+        .insert_batch(&route, vec![low, normal, high, critical])
+        .await
+        .unwrap();
+    let worker = Worker::new("prio-worker", route.clone()).unwrap();
+    let ttl = Duration::from_secs(30);
+    for expected_id in expected {
+        let claim = store
+            .claim_for(&worker, 1, ttl)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(claim.job.id, expected_id);
+        store.complete_trigger(claim.lease).await.unwrap();
+    }
+
+    let a1 = store
+        .acquire_partitions("prio", "pod-a", 4, 4, ttl)
+        .await
+        .unwrap();
+    assert_eq!(
+        a1.iter().map(|l| l.partition).collect::<Vec<_>>(),
+        vec![0, 1, 2, 3]
+    );
+    assert_eq!(
+        store.active_partition_owners("prio").await.unwrap(),
+        vec!["pod-a".to_string()]
+    );
+    let b1 = store
+        .acquire_partitions("prio", "pod-b", 4, 4, ttl)
+        .await
+        .unwrap();
+    let a2 = store
+        .acquire_partitions("prio", "pod-a", 4, 4, ttl)
+        .await
+        .unwrap();
+    assert_eq!(a2.len(), 2);
+    assert_eq!(b1.len(), 2);
+    let mut union: Vec<u16> = a2.iter().chain(b1.iter()).map(|l| l.partition).collect();
+    union.sort_unstable();
+    assert_eq!(union, vec![0, 1, 2, 3]);
+
+    store.release_partitions("prio", "pod-b").await.unwrap();
+    let a3 = store
+        .acquire_partitions("prio", "pod-a", 4, 4, ttl)
+        .await
+        .unwrap();
+    assert_eq!(
+        a3.iter().map(|l| l.partition).collect::<Vec<_>>(),
+        vec![0, 1, 2, 3]
+    );
+    store.release_partitions("prio", "pod-a").await.unwrap();
+    assert!(
+        store
+            .active_partition_owners("prio")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

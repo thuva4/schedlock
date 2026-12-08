@@ -8,9 +8,34 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use thiserror::Error;
 
+pub const MAX_HANDLER_LEN: usize = 128;
+pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
+
 pub type JobPayload = serde_json::Value;
 pub type Result<T> = std::result::Result<T, SchedError>;
 pub type Timestamp = DateTime<Utc>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum Priority {
+    Low,
+    #[default]
+    Normal,
+    High,
+    Critical,
+}
+
+impl Priority {
+    #[doc(hidden)]
+    pub const fn rank(self) -> i16 {
+        match self {
+            Self::Critical => 0,
+            Self::High => 1,
+            Self::Normal => 2,
+            Self::Low => 3,
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum SchedError {
@@ -29,6 +54,10 @@ pub enum SchedError {
 impl SchedError {
     pub fn store(error: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self::Store(Box::new(error))
+    }
+
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::Store(_))
     }
 }
 
@@ -194,6 +223,8 @@ pub struct Trigger {
     pub misfire: MisfirePolicy,
     pub grace: Duration,
     pub retry: RetryPolicy,
+    #[serde(default)]
+    pub priority: Priority,
 }
 
 impl Trigger {
@@ -206,6 +237,7 @@ impl Trigger {
             misfire: MisfirePolicy::default(),
             grace: Duration::from_secs(1),
             retry: RetryPolicy::default(),
+            priority: Priority::Normal,
         }
     }
 
@@ -267,6 +299,12 @@ impl Trigger {
         self
     }
 
+    #[must_use]
+    pub fn with_priority(mut self, priority: Priority) -> Self {
+        self.priority = priority;
+        self
+    }
+
     /// # Errors
     /// Rejects invalid definitions, including corrupted persisted schedules.
     pub fn validate_definition(&self) -> Result<()> {
@@ -275,14 +313,40 @@ impl Trigger {
 
     pub(crate) fn validate(&self) -> Result<Timestamp> {
         if self.handler.trim().is_empty()
+            || self.handler.len() > MAX_HANDLER_LEN
+            || self.handler.contains('\0')
+            || estimated_json_bytes(&self.payload) > DEFAULT_MAX_PAYLOAD_BYTES
             || self.retry.max_retries > i32::MAX as u32
             || self.retry.base > self.retry.cap
             || self.retry.cap > MAX_RETRY_CAP
         {
-            return Err(SchedError::Invalid("invalid handler or retry settings"));
+            return Err(SchedError::Invalid(
+                "invalid handler, payload, or retry settings",
+            ));
         }
         micros(self.retry.base)?;
         micros(self.retry.cap)?;
         self.schedule.first()
+    }
+}
+
+fn estimated_json_bytes(value: &JobPayload) -> usize {
+    match value {
+        JobPayload::Null => 4,
+        JobPayload::Bool(true) => 4,
+        JobPayload::Bool(false) => 5,
+        JobPayload::Number(_) => 20,
+        JobPayload::String(s) => s.len() + 2,
+        JobPayload::Array(items) => {
+            2 + items.iter().map(estimated_json_bytes).sum::<usize>()
+                + items.len().saturating_sub(1)
+        }
+        JobPayload::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(k, v)| k.len() + 3 + estimated_json_bytes(v))
+                .sum::<usize>()
+                + map.len().saturating_sub(1)
+        }
     }
 }
