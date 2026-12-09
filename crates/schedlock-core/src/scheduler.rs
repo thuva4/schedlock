@@ -104,6 +104,12 @@ impl SchedulerBuilder {
     }
 }
 
+struct DynamicPartitions {
+    store: Arc<dyn PartitionStore>,
+    partition_count: u16,
+    max_partitions: u16,
+}
+
 /// A replica with a bounded number of concurrent handlers.
 ///
 /// # Examples
@@ -117,12 +123,6 @@ impl SchedulerBuilder {
 /// });
 /// # Ok::<(), SchedError>(())
 /// ```
-struct DynamicPartitions {
-    store: Arc<dyn PartitionStore>,
-    partition_count: u16,
-    max_partitions: u16,
-}
-
 pub struct Scheduler {
     store: Arc<dyn JobStore>,
     config: Config,
@@ -346,12 +346,15 @@ impl Scheduler {
         let mut backoff = self.config.poll_interval;
         let mut idle = Duration::ZERO;
         let cap = self.resilience.max_poll_backoff.max(backoff);
-        let mut owned_partitions: Vec<u16> = Vec::new();
+        let mut owned_partitions: Vec<Worker> = Vec::new();
+        let mut empty_polls = 0;
         let mut rr_cursor: usize = 0;
         let mut next_rebalance = Instant::now();
         loop {
             let free = self.config.concurrency - workers.len() as u32;
             let now = Instant::now();
+            let can_poll =
+                free > 0 && (self.dynamic_partitions.is_none() || !owned_partitions.is_empty());
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
@@ -375,7 +378,19 @@ impl Scheduler {
                     .and_then(|r| r);
                     match res {
                         Ok(leases) => {
-                            owned_partitions = leases.into_iter().map(|l| l.partition).collect();
+                            owned_partitions.clear();
+                            for lease in leases {
+                                let route = Route::new(
+                                    self.worker.route.queue(),
+                                    lease.partition,
+                                    self.worker.route.revision(),
+                                )?;
+                                owned_partitions.push(Worker::new(self.worker.name(), route)?);
+                            }
+                            if owned_partitions.is_empty() {
+                                // An idle replica is healthy after a successful rebalance.
+                                self.health().available();
+                            }
                             next_rebalance = Instant::now() + self.config.heartbeat_interval;
                             if !owned_partitions.is_empty() && next_poll > Instant::now() {
                                 next_poll = Instant::now();
@@ -386,77 +401,39 @@ impl Scheduler {
                             break;
                         }
                         Err(err) => {
+                            // Stop claiming from stale assignments until a refresh succeeds.
+                            owned_partitions.clear();
+                            self.metrics.store_error();
+                            self.health().unavailable();
                             warn!(%err, "partition rebalance failed");
                             next_rebalance =
                                 Instant::now() + Jitter::Equal.sample(self.config.heartbeat_interval);
                         }
                     }
                 }
-                _ = wait_wakeup(self.wakeup.as_deref()), if free > 0 && self.wakeup.is_some() && next_poll > now => {
+                _ = wait_wakeup(self.wakeup.as_deref()), if can_poll && self.wakeup.is_some() && next_poll > now => {
                     idle = Duration::ZERO;
                     next_poll = Instant::now();
                 }
-                _ = sleep_until(next_poll), if free > 0 => {
+                _ = sleep_until(next_poll), if can_poll => {
                     if stop.is_cancelled() { break; }
-                    let started = Instant::now();
-                    let batch = if self.dynamic_partitions.is_some() {
-                        if owned_partitions.is_empty() {
-                            Ok(Vec::new())
-                        } else {
-                            let mut remaining = free;
-                            let mut all_claims = Vec::new();
-                            let mut claim_err = None;
-                            let count = owned_partitions.len();
-                            for offset in 0..count {
-                                if remaining == 0 {
-                                    break;
-                                }
-                                let part = owned_partitions[(rr_cursor + offset) % count];
-                                let worker = Worker::new(
-                                    self.worker.name(),
-                                    Route::new(
-                                        self.worker.route.queue(),
-                                        part,
-                                        self.worker.route.revision(),
-                                    )?,
-                                )?;
-                                match tokio::time::timeout(
-                                    self.resilience.store_timeout,
-                                    self.store.claim_for(
-                                        &worker,
-                                        remaining.min(512),
-                                        self.config.lease_duration,
-                                    ),
-                                )
-                                .await
-                                .map_err(SchedError::store)
-                                .and_then(|result| result)
-                                {
-                                    Ok(claims) => {
-                                        remaining = remaining.saturating_sub(claims.len() as u32);
-                                        all_claims.extend(claims);
-                                    }
-                                    Err(err) => {
-                                        claim_err = Some(err);
-                                        break;
-                                    }
-                                }
-                            }
-                            rr_cursor = (rr_cursor + 1) % count;
-                            match claim_err {
-                                Some(err) => Err(err),
-                                None => Ok(all_claims),
-                            }
-                        }
+                    // Each claim commits independently. Start its handlers before
+                    // another partition can time out or return an error.
+                    let worker = if self.dynamic_partitions.is_some() {
+                        let index = rr_cursor % owned_partitions.len();
+                        rr_cursor = index + 1;
+                        &owned_partitions[index]
                     } else {
-                        tokio::time::timeout(
-                            self.resilience.store_timeout,
-                            self.store.claim_for(&self.worker, free.min(512), self.config.lease_duration),
-                        )
-                        .await
-                        .map_err(SchedError::store)
-                        .and_then(|result| result)
+                        &self.worker
                     };
+                    let started = Instant::now();
+                    let batch = tokio::time::timeout(
+                        self.resilience.store_timeout,
+                        self.store.claim_for(worker, free.min(512), self.config.lease_duration),
+                    )
+                    .await
+                    .map_err(SchedError::store)
+                    .and_then(|result| result);
                     self.metrics.poll(started.elapsed(),batch.is_err());
                     let health = self.health();
                     if stop.is_cancelled() {
@@ -469,6 +446,15 @@ impl Scheduler {
                     match batch {
                         Ok(claims) => {
                             backoff = self.config.poll_interval;
+                            // Apply idle backoff only after one full empty sweep.
+                            if claims.is_empty() {
+                                empty_polls += 1;
+                                if empty_polls < owned_partitions.len() {
+                                    next_poll = Instant::now();
+                                    continue;
+                                }
+                            }
+                            empty_polls = 0;
                             // Drain ready work immediately. Ramp up to the configured
                             // idle interval with independent jitter on each replica.
                             idle = if claims.is_empty() {
@@ -486,7 +472,7 @@ impl Scheduler {
                                     store: self.store.clone(),
                                     completions: completions.clone(),
                                     outbox: self.outbox.clone(),
-                                    route: self.worker.route.clone(),
+                                    route: worker.route.clone(),
                                     shutdown,
                                     cancellation,
                                     grace: self.cancellation_grace,
