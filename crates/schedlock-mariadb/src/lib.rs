@@ -434,16 +434,20 @@ impl MariaDbStore {
         .map_err(SchedError::store)?
         .ok_or(SchedError::LeaseLost)?;
         let mut at: Timestamp = raw.try_get("_now").map_err(SchedError::store)?;
-        let queue_name: String = raw.try_get("queue_name").map_err(SchedError::store)?;
-        if matches!(update, Update::Renew(_)) && self.queue_cap(&queue_name).await? > 0 {
-            // An uncommitted extension must not make an expired slot appear free.
-            at = sqlx::query_scalar(
-                "SELECT UTC_TIMESTAMP(6) FROM schedlock_queues WHERE name=? FOR UPDATE",
-            )
-            .bind(&queue_name)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(SchedError::store)?;
+        if matches!(update, Update::Renew(_)) {
+            // SQLx exposes the ascii_bin queue name as VARBINARY.
+            let bytes: &[u8] = raw.try_get("queue_name").map_err(SchedError::store)?;
+            let queue = std::str::from_utf8(bytes).map_err(SchedError::store)?;
+            if self.queue_cap(queue).await? > 0 {
+                // An uncommitted extension must not make an expired slot appear free.
+                at = sqlx::query_scalar(
+                    "SELECT UTC_TIMESTAMP(6) FROM schedlock_queues WHERE name=? FOR UPDATE",
+                )
+                .bind(queue)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(SchedError::store)?;
+            }
         }
         let mut record = Record::try_from(Row::from_row(&raw).map_err(SchedError::store)?)?;
         if let Some(event) = record.update_event(lease, at, update, self.jitter)?
