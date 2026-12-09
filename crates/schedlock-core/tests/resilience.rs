@@ -570,7 +570,7 @@ async fn execution_timeout_cancels_handler_before_abort() {
 
 struct FlakyFinalWrite {
     data: MemoryStore,
-    fail_completes: AtomicUsize,
+    complete_attempts: AtomicUsize,
 }
 
 #[async_trait]
@@ -585,12 +585,7 @@ impl JobStore for FlakyFinalWrite {
         self.data.claim_due_triggers(limit, ttl).await
     }
     async fn update(&self, lease: Lease, update: Update) -> Result<()> {
-        if matches!(update, Update::Complete)
-            && self
-                .fail_completes
-                .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
-                .is_ok()
-        {
+        if matches!(update, Update::Complete) && self.complete_attempts.fetch_add(1, SeqCst) < 4 {
             return Err(offline());
         }
         self.data.update(lease, update).await
@@ -601,7 +596,7 @@ impl JobStore for FlakyFinalWrite {
 async fn final_write_retries_renew_lease() {
     let store = Arc::new(FlakyFinalWrite {
         data: MemoryStore::default(),
-        fail_completes: AtomicUsize::new(4),
+        complete_attempts: AtomicUsize::new(0),
     });
     let trigger = Trigger::once("work", Utc::now());
     let id = trigger.id;
