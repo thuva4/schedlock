@@ -39,6 +39,12 @@ impl JobStore for Faults {
             _ => self.data.claim_due_triggers(limit, ttl).await,
         }
     }
+    async fn claim_for(&self, worker: &Worker, limit: u32, ttl: Duration) -> Result<Vec<Claim>> {
+        if worker.route.partition() == 1 {
+            return Err(offline());
+        }
+        self.claim_due_triggers(limit, ttl).await
+    }
     async fn update(&self, lease: Lease, update: Update) -> Result<()> {
         if self.fail_first_renewal {
             if matches!(update, Update::Renew(_)) && self.writes.fetch_add(1, SeqCst) == 0 {
@@ -1071,4 +1077,42 @@ async fn background_retention_runner_purges_and_prunes() {
     .unwrap();
     stop.cancel();
     timeout(SECOND * 2, runner).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_failing_partition_does_not_strand_an_existing_claim() {
+    let store = Arc::new(Faults {
+        polls: AtomicUsize::new(3),
+        writes: AtomicUsize::new(1),
+        ..Faults::default()
+    });
+    let trigger = Trigger::once("work", Utc::now());
+    let id = trigger.id;
+    store.insert(trigger).await.unwrap();
+    let mut scheduler = Scheduler::builder(store.clone())
+        .concurrency(2)
+        .build()
+        .unwrap()
+        .with_dynamic_partitions(Arc::new(MemoryStore::default()), 2, 2)
+        .unwrap();
+    scheduler.register("work", |_| async { Ok(()) });
+    let metrics = scheduler.metrics();
+    let stop = CancellationToken::new();
+    let running = tokio::spawn(scheduler.run(stop.clone()));
+    timeout(SECOND, async {
+        while !metrics
+            .prometheus()
+            .contains("schedlock_poll_errors_total 1\n")
+        {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.cancel();
+    running.await.unwrap().unwrap();
+    assert_eq!(
+        store.get(id).await.unwrap().unwrap().state,
+        State::Completed
+    );
 }
