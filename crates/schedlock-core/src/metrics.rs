@@ -40,6 +40,10 @@ impl OutcomeKind {
 
 struct Inner {
     route: RwLock<(String, u16)>,
+    dynamic: std::sync::atomic::AtomicBool,
+    owned: AtomicU64,
+    error_threshold: AtomicU64,
+    consecutive_errors: AtomicU64,
     claims: AtomicU64,
     polls: AtomicU64,
     poll_errors: AtomicU64,
@@ -68,6 +72,10 @@ impl Default for Inner {
     fn default() -> Self {
         Self {
             route: RwLock::new(("default".into(), 0)),
+            dynamic: Default::default(),
+            owned: Default::default(),
+            error_threshold: AtomicU64::new(1),
+            consecutive_errors: Default::default(),
             claims: AtomicU64::default(),
             polls: AtomicU64::default(),
             poll_errors: AtomicU64::default(),
@@ -112,6 +120,15 @@ impl Metrics {
     pub(crate) fn set_route(&self, route: &crate::Route) {
         *self.0.route.write().unwrap() = (route.queue().to_owned(), route.partition());
     }
+    pub(crate) fn set_dynamic(&self) {
+        self.0.dynamic.store(true, Relaxed);
+    }
+    pub(crate) fn set_owned(&self, n: usize) {
+        self.0.owned.store(n as u64, Relaxed);
+    }
+    pub(crate) fn set_threshold(&self, n: u32) {
+        self.0.error_threshold.store(u64::from(n), Relaxed);
+    }
     pub(crate) fn start(&self, retries: u32, lag: Duration) -> Active {
         let inner = &self.0;
         inner.claims.fetch_add(1, Relaxed);
@@ -142,10 +159,15 @@ impl Metrics {
         self.store_error();
     }
     pub(crate) fn store_error(&self) {
-        self.0.health.unavailable();
+        if self.0.consecutive_errors.fetch_add(1, Relaxed) + 1
+            >= self.0.error_threshold.load(Relaxed)
+        {
+            self.0.health.unavailable();
+        }
         self.0.errors.fetch_add(1, Relaxed);
     }
     pub(crate) fn store_recovered(&self) {
+        self.0.consecutive_errors.store(0, Relaxed);
         self.0.health.available();
     }
     pub(crate) fn lost(&self) {
@@ -188,10 +210,13 @@ impl Metrics {
 
     fn route_labels(&self) -> String {
         let route = self.0.route.read().unwrap();
+        if self.0.dynamic.load(Relaxed) {
+            return format!("queue=\"{}\",partition=\"dynamic\"", route.0);
+        }
         format!("queue=\"{}\",partition=\"{}\"", route.0, route.1)
     }
 
-    fn counters(m: &Inner) -> [(&'static str, &'static str, &AtomicU64); 17] {
+    fn counters(m: &Inner) -> [(&'static str, &'static str, &AtomicU64); 18] {
         [
             ("polls_total", "counter", &m.polls),
             ("renew_errors_total", "counter", &m.renew_errors),
@@ -200,6 +225,7 @@ impl Metrics {
             ("poll_microseconds_total", "counter", &m.poll_micros),
             ("claims_total", "counter", &m.claims),
             ("active", "gauge", &m.active),
+            ("owned_partitions", "gauge", &m.owned),
             ("successes_total", "counter", &m.success),
             ("failures_total", "counter", &m.failures),
             ("transient_failures_total", "counter", &m.transient_failures),
@@ -300,19 +326,36 @@ impl MetricsRegistry {
     }
 
     pub fn register(&self, metrics: Metrics) {
-        self.0.write().unwrap().push(metrics);
+        let mut list = self.0.write().unwrap();
+        if !list.iter().any(|other| Arc::ptr_eq(&other.0, &metrics.0)) {
+            list.push(metrics);
+        }
     }
 
     /// Render all registered schedulers with `queue` and `partition` labels and
     /// a single `# TYPE` header per metric family.
     pub fn prometheus(&self) -> String {
-        let entries: Vec<(Metrics, String)> = self
-            .0
-            .read()
-            .unwrap()
-            .iter()
-            .map(|m| (m.clone(), m.route_labels()))
-            .collect();
+        // Sum disjoint workers sharing one label set, including histogram buckets.
+        let mut groups = std::collections::BTreeMap::<String, Metrics>::new();
+        for worker in self.0.read().unwrap().iter() {
+            let group = groups.entry(worker.route_labels()).or_default();
+            for ((_, _, to), (_, _, from)) in Metrics::counters(&group.0)
+                .into_iter()
+                .zip(Metrics::counters(&worker.0))
+            {
+                to.fetch_add(from.load(Relaxed), Relaxed);
+            }
+            fn values(m: &Inner) -> Vec<&AtomicU64> {
+                let mut items = [&m.micros, &m.lag_micros].to_vec();
+                items.extend(&m.durations);
+                items.extend(&m.lag_durations);
+                items
+            }
+            for (to, from) in values(&group.0).into_iter().zip(values(&worker.0)) {
+                to.fetch_add(from.load(Relaxed), Relaxed);
+            }
+        }
+        let entries: Vec<_> = groups.into_iter().map(|(labels, m)| (m, labels)).collect();
         if entries.is_empty() {
             return String::new();
         }

@@ -644,6 +644,18 @@ pub async fn outbox(store: Arc<dyn OutboxStore>) {
     let payload = Trigger::once("publish", Utc::now() - Duration::from_secs(1)).payload("hello");
     let id = payload.id;
     store.insert_batch(&source, vec![payload]).await.unwrap();
+    let dispatcher = Scheduler::dispatcher(store.clone(), Config::default(), target.clone())
+        .unwrap()
+        .with_worker(producer.clone());
+    let rejected = timeout(
+        Duration::from_secs(5),
+        dispatcher.run(CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(!rejected.is_retryable());
+    assert_eq!(store.get(id).await.unwrap().unwrap().state, State::Pending);
     let lease = store
         .claim_for(&producer, 1, Duration::from_secs(30))
         .await
@@ -651,7 +663,13 @@ pub async fn outbox(store: Arc<dyn OutboxStore>) {
         .pop()
         .unwrap()
         .lease;
-    assert!(store.dispatch(lease, &target).await.is_err());
+    assert!(
+        !store
+            .dispatch(lease, &target)
+            .await
+            .unwrap_err()
+            .is_retryable()
+    );
     assert_eq!(store.get(id).await.unwrap().unwrap().state, State::Running);
     store.declare_queue(&target, 0).await.unwrap();
     let message = store.dispatch(lease, &target).await.unwrap();
@@ -899,7 +917,27 @@ pub async fn partitions_and_priority(store: Arc<dyn PartitionStore>) {
     union.sort_unstable();
     assert_eq!(union, vec![0, 1, 2, 3]);
 
+    let held = &b1[0];
+    let assigned = Worker::new("pod-b", Route::new("prio", held.partition, 1).unwrap())
+        .unwrap()
+        .with_partition_token(held.token);
+    store
+        .insert_batch(&assigned.route, vec![Trigger::once("guarded", due)])
+        .await
+        .unwrap();
+    let job = store
+        .claim_for(&assigned, 1, ttl)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    store.extend_lease(job.lease, ttl).await.unwrap();
+    store.complete_trigger(job.lease).await.unwrap();
     store.release_partitions("prio", "pod-b").await.unwrap();
+    assert!(matches!(
+        store.claim_for(&assigned, 1, ttl).await,
+        Err(SchedError::LeaseLost)
+    ));
     let a3 = store
         .acquire_partitions("prio", "pod-a", 4, 4, ttl)
         .await

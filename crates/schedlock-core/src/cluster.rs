@@ -89,6 +89,7 @@ impl Route {
 pub struct Worker {
     pub route: Route,
     name: String,
+    partition_token: Option<Uuid>,
 }
 
 impl Default for Worker {
@@ -96,6 +97,7 @@ impl Default for Worker {
         Self {
             route: Route::default(),
             name: Uuid::new_v4().to_string(),
+            partition_token: None,
         }
     }
 }
@@ -107,8 +109,20 @@ impl Worker {
         check_name(name)?;
         Ok(Self {
             name: name.into(),
+            partition_token: None,
             route,
         })
+    }
+
+    /// Restrict claims to this dynamic assignment. Stores check under the claim lock.
+    #[must_use]
+    pub fn with_partition_token(mut self, token: Uuid) -> Self {
+        self.partition_token = Some(token);
+        self
+    }
+
+    pub fn partition_token(&self) -> Option<Uuid> {
+        self.partition_token
     }
 
     pub fn name(&self) -> &str {
@@ -195,6 +209,13 @@ impl Health {
 /// Optional durable handoff to a separate executor or broker publisher.
 #[async_trait]
 pub trait OutboxStore: ClusterStore {
+    /// Check a destination before claiming any source jobs.
+    /// # Errors
+    /// Returns an error for an undeclared destination or unavailable database.
+    async fn validate_destination(&self, _destination: &Route) -> Result<()> {
+        Ok(())
+    }
+
     /// Advance the leased source and enqueue one independent delivery in the
     /// same transaction. The returned ID is stable across publication retries.
     /// # Errors

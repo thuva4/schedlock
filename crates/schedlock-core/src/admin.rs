@@ -102,6 +102,13 @@ pub struct Summary {
 /// Callers must authorise access before calling this interface.
 #[async_trait]
 pub trait AdminStore: JobStore {
+    /// Use the clock that timestamps history and completions.
+    /// # Errors
+    /// Returns a store error when the clock is unavailable.
+    async fn retention_time(&self) -> Result<Timestamp> {
+        Ok(Utc::now())
+    }
+
     /// # Errors
     /// Rejects missing IDs, invalid transitions, invalid schedules and store failures.
     async fn administer(&self, id: Uuid, command: Command) -> Result<()>;
@@ -287,7 +294,7 @@ pub struct RetentionConfig {
 impl Default for RetentionConfig {
     fn default() -> Self {
         Self {
-            interval: std::time::Duration::from_secs(300),
+            interval: std::time::Duration::from_secs(30),
             completed_ttl: Some(std::time::Duration::from_secs(7 * 86_400)),
             history_ttl: Some(std::time::Duration::from_secs(30 * 86_400)),
             max_batches_per_sweep: 100,
@@ -365,10 +372,16 @@ pub async fn run_retention_sweep(
 ) -> Result<RetentionReport> {
     config.validate()?;
     let mut report = RetentionReport::default();
+    let now = tokio::time::timeout(config.store_timeout, store.retention_time())
+        .await
+        .map_err(SchedError::store)??;
     if let Some(ttl) = config.completed_ttl {
         let delta = chrono::TimeDelta::from_std(ttl)
             .map_err(|_| SchedError::Invalid("retention TTL overflow"))?;
-        let cutoff = domain::truncate(Utc::now() - delta);
+        let cutoff = domain::truncate(
+            now.checked_sub_signed(delta)
+                .ok_or(SchedError::Invalid("retention TTL overflow"))?,
+        );
         for _ in 0..config.max_batches_per_sweep {
             let deleted =
                 tokio::time::timeout(config.store_timeout, store.purge_completed_before(cutoff))
@@ -383,7 +396,10 @@ pub async fn run_retention_sweep(
     if let Some(ttl) = config.history_ttl {
         let delta = chrono::TimeDelta::from_std(ttl)
             .map_err(|_| SchedError::Invalid("retention TTL overflow"))?;
-        let cutoff = domain::truncate(Utc::now() - delta);
+        let cutoff = domain::truncate(
+            now.checked_sub_signed(delta)
+                .ok_or(SchedError::Invalid("retention TTL overflow"))?,
+        );
         for _ in 0..config.max_batches_per_sweep {
             let pruned = tokio::time::timeout(config.store_timeout, store.prune_history(cutoff))
                 .await
