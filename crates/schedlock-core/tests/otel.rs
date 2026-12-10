@@ -1,7 +1,7 @@
 #![cfg(feature = "opentelemetry")]
 use opentelemetry::{
     global,
-    trace::{Status, TraceContextExt},
+    trace::{Status, TraceContextExt, Tracer},
 };
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
 use schedlock_core::*;
@@ -15,7 +15,13 @@ async fn exports_span_and_propagates_context() {
         .build();
     global::set_tracer_provider(provider.clone());
     let store = Arc::new(MemoryStore::default());
-    let trigger = Trigger::once("work", Utc::now() - chrono::Duration::milliseconds(25));
+    let producer =
+        opentelemetry::Context::current_with_span(global::tracer("test").start("producer"));
+    let trigger = {
+        let _guard = producer.clone().attach();
+        Trigger::once("work", Utc::now() - chrono::Duration::milliseconds(25)).with_current_trace()
+    };
+    let trigger: Trigger = serde_json::from_value(serde_json::to_value(&trigger).unwrap()).unwrap();
     let trigger_id = trigger.id;
     let route = Route::new("otel-q", 3, 1).unwrap();
     store.declare_queue(&route, 0).await.unwrap();
@@ -44,6 +50,14 @@ async fn exports_span_and_propagates_context() {
     provider.force_flush().unwrap();
     let spans = exporter.get_finished_spans().unwrap();
     assert_eq!(spans.len(), 1);
+    assert_eq!(
+        spans[0].parent_span_id,
+        producer.span().span_context().span_id()
+    );
+    assert_eq!(
+        spans[0].span_context.trace_id(),
+        producer.span().span_context().trace_id()
+    );
     assert_eq!(spans[0].name, "schedlock.execute");
     assert_eq!(spans[0].status, Status::Ok);
     let attrs: std::collections::HashMap<_, _> = spans[0]

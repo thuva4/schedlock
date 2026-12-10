@@ -1275,3 +1275,73 @@ async fn registry_coalesces_routes_and_ignores_duplicate_handles() {
         );
     }
 }
+
+#[tokio::test]
+async fn strict_registration_preserves_unhandled_occurrences_for_recovery() {
+    let store = Arc::new(MemoryStore::default());
+    let job = Trigger::once("v2", Utc::now());
+    let id = job.id;
+    store.insert(job).await.unwrap();
+    let s = Scheduler::new(store.clone(), Config::default())
+        .unwrap()
+        .with_strict_handlers();
+    let result = timeout(SECOND, s.run(CancellationToken::new()))
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(SchedError::Invalid(_))));
+    let row = store.get(id).await.unwrap().unwrap();
+    assert_eq!(row.state, State::Running);
+    assert_eq!(row.retries, 0);
+}
+
+#[tokio::test]
+async fn handler_limits_serialize_and_pause_new_starts_after_failure() {
+    let store = Arc::new(MemoryStore::default());
+    for _ in 0..3 {
+        store
+            .insert(Trigger::once("api", Utc::now()))
+            .await
+            .unwrap();
+    }
+    let mut scheduler = Scheduler::new(store, Config::default()).unwrap();
+    scheduler
+        .limit_handler(
+            "api",
+            1,
+            Duration::from_millis(25),
+            Some((1, Duration::from_millis(80))),
+        )
+        .unwrap();
+    let times = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = times.clone();
+    let stop = CancellationToken::new();
+    let cancel = stop.clone();
+    scheduler.register("api", move |_| {
+        let n = {
+            let mut starts = observed.lock().unwrap();
+            starts.push(tokio::time::Instant::now());
+            starts.len()
+        };
+        let done = cancel.clone();
+        async move {
+            if n == 1 {
+                return Err("upstream unavailable".to_owned());
+            }
+            if n == 2 {
+                sleep(Duration::from_millis(50)).await;
+            }
+            if n == 3 {
+                done.cancel();
+            }
+            Ok(())
+        }
+    });
+    timeout(SECOND * 3, scheduler.run(stop))
+        .await
+        .unwrap()
+        .unwrap();
+    let starts = times.lock().unwrap();
+    assert_eq!(starts.len(), 3);
+    assert!(starts[1] - starts[0] >= Duration::from_millis(80));
+    assert!(starts[2] - starts[1] >= Duration::from_millis(50));
+}

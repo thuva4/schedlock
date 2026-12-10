@@ -9,6 +9,7 @@ readme.workspace = true
 
 [features]
 conformance = []
+opentelemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk"]
 
 [dependencies]
 async-trait.workspace = true
@@ -22,6 +23,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 opentelemetry = { version = "0.31", default-features = false, features = ["trace"], optional = true }
+opentelemetry_sdk = { version = "0.31", default-features = false, features = ["trace"], optional = true }
 rand = "0.9"
 
 [dev-dependencies]

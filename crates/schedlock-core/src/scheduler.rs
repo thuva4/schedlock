@@ -127,6 +127,8 @@ pub struct Scheduler {
     store: Arc<dyn JobStore>,
     config: Config,
     handlers: HashMap<String, Handler>,
+    gates: HashMap<String, Arc<HandlerGate>>,
+    strict_handlers: bool,
     resilience: Resilience,
     cancellation_grace: Duration,
     drain_timeout: Duration,
@@ -165,6 +167,8 @@ impl Scheduler {
             store,
             config,
             handlers: HashMap::new(),
+            gates: HashMap::new(),
+            strict_handlers: false,
             resilience: Resilience::default(),
             cancellation_grace: Duration::from_millis(100),
             drain_timeout: Duration::from_secs(30),
@@ -316,6 +320,50 @@ impl Scheduler {
 
     pub fn metrics(&self) -> Metrics {
         self.metrics.clone()
+    }
+
+    /// Stop on a missing handler. Leave its lease for a compatible replica
+    /// instead of spending the job's retry budget.
+    #[must_use]
+    pub fn with_strict_handlers(mut self) -> Self {
+        self.strict_handlers = true;
+        self
+    }
+
+    /// Limit a handler on this scheduler. Waiting consumes an execution slot
+    /// and counts toward the execution deadline. Zero spacing allows bursts.
+    /// The breaker pauses new starts after consecutive transient failures.
+    /// # Errors
+    /// Rejects invalid concurrency, cooldown or time arithmetic.
+    pub fn limit_handler(
+        &mut self,
+        name: impl Into<String>,
+        concurrency: usize,
+        spacing: Duration,
+        breaker: Option<(u32, Duration)>,
+    ) -> Result<()> {
+        if concurrency == 0
+            || concurrency > tokio::sync::Semaphore::MAX_PERMITS
+            || Instant::now().checked_add(spacing).is_none()
+            || breaker.is_some_and(|(n, d)| {
+                n == 0 || d.is_zero() || Instant::now().checked_add(d).is_none()
+            })
+        {
+            return Err(SchedError::Invalid("invalid handler limits"));
+        }
+        self.gates.insert(
+            name.into(),
+            Arc::new(HandlerGate {
+                permits: tokio::sync::Semaphore::new(concurrency),
+                spacing,
+                breaker,
+                state: std::sync::Mutex::new(GateState {
+                    next: Instant::now(),
+                    failures: 0,
+                }),
+            }),
+        );
+        Ok(())
     }
 
     /// Register or replace a handler. Return an error string to apply its retry policy.
@@ -492,7 +540,7 @@ impl Scheduler {
                     let started = Instant::now();
                     let batch = tokio::time::timeout(
                         self.resilience.store_timeout,
-                        self.store.claim_for(worker, free.min(512), self.config.lease_duration),
+                        self.store.claim_with_context(worker, free.min(512), self.config.lease_duration),
                     )
                     .await
                     .map_err(SchedError::store)
@@ -522,8 +570,14 @@ impl Scheduler {
                                 idle.saturating_mul(2).max(Duration::from_millis(1)).min(backoff)
                             } else {Duration::ZERO};
                             next_poll = Instant::now() + Jitter::Equal.sample(idle);
-                            for claim in claims {
+                            for (claim, trace_context) in claims {
                                 let handler = self.handlers.get(&claim.job.handler).cloned();
+                                if self.strict_handlers && handler.is_none() && self.outbox.is_none() {
+                                    error!(id=%claim.job.id, "missing handler, stopping worker");
+                                    failure.get_or_insert(SchedError::Invalid("unregistered handler"));
+                                    continue;
+                                }
+                                let gate = self.gates.get(&claim.job.handler).cloned();
                                 let span = info_span!("schedlock.run", id = %claim.job.id,
                                     handler = %claim.job.handler, retries = claim.job.retries,
                                     scheduled_at = %claim.job.scheduled_at);
@@ -534,6 +588,8 @@ impl Scheduler {
                                     completions: completions.clone(),
                                     outbox: self.outbox.clone(),
                                     route: worker.route.clone(),
+                                    trace_context,
+                                    gate,
                                     shutdown,
                                     cancellation,
                                     grace: self.cancellation_grace,
@@ -544,6 +600,7 @@ impl Scheduler {
                                     claim, handler, started,
                                 ).instrument(span));
                             }
+                            if failure.is_some() { break; }
                         }
                         Err(SchedError::LeaseLost) if self.dynamic_partitions.is_some() => {
                             owned_partitions.clear();
@@ -687,11 +744,77 @@ struct Outbox {
     destination: Route,
 }
 
+struct HandlerGate {
+    permits: tokio::sync::Semaphore,
+    spacing: Duration,
+    breaker: Option<(u32, Duration)>,
+    state: std::sync::Mutex<GateState>,
+}
+
+struct GateState {
+    next: Instant,
+    failures: u32,
+}
+
+impl HandlerGate {
+    async fn run(&self, handler: Handler, ctx: JobContext) -> JobResult {
+        let _permit = self
+            .permits
+            .acquire()
+            .await
+            .expect("private semaphore stays open");
+        loop {
+            let next = {
+                let mut state = self.state.lock().unwrap();
+                let now = Instant::now();
+                if state.next <= now {
+                    state.next = now + self.spacing;
+                    break;
+                }
+                state.next
+            };
+            sleep_until(next).await;
+        }
+        let mut attempt = GateAttempt {
+            gate: self,
+            failed: true,
+        };
+        let result = handler(ctx).await;
+        attempt.failed = matches!(result, Err(JobError::Transient(_)));
+        result
+    }
+}
+
+// A panic or a dropped in-flight handler also counts toward the breaker.
+struct GateAttempt<'a> {
+    gate: &'a HandlerGate,
+    failed: bool,
+}
+impl Drop for GateAttempt<'_> {
+    fn drop(&mut self) {
+        let Some((limit, cooldown)) = self.gate.breaker else {
+            return;
+        };
+        let mut state = self.gate.state.lock().unwrap();
+        if self.failed {
+            state.failures += 1;
+            if state.failures >= limit {
+                state.next = state.next.max(Instant::now() + cooldown);
+                state.failures = 0;
+            }
+        } else {
+            state.failures = 0;
+        }
+    }
+}
+
 struct Delivery {
+    gate: Option<Arc<HandlerGate>>,
     store: Arc<dyn JobStore>,
     completions: Option<Sender>,
     outbox: Option<Outbox>,
     route: Route,
+    trace_context: Option<TraceCarrier>,
     shutdown: CancellationToken,
     cancellation: CancellationToken,
     grace: Duration,
@@ -704,6 +827,8 @@ async fn execute(
         completions,
         outbox,
         route,
+        trace_context,
+        gate,
         shutdown,
         cancellation,
         grace,
@@ -755,7 +880,10 @@ async fn execute(
                 return Ok(());
             }
             match handler {
-                Some(handler) => handler(ctx).await,
+                Some(handler) => match gate {
+                    Some(gate) => gate.run(handler, ctx).await,
+                    None => handler(ctx).await,
+                },
                 None => Err(JobError::Transient("unregistered handler".to_owned())),
             }
         };
@@ -931,8 +1059,13 @@ async fn execute(
         }
     };
     #[cfg(feature = "opentelemetry")]
-    let context =
-        Context::current_with_span(global::tracer("schedlock").start("schedlock.execute"));
+    let context = {
+        let parent = trace_context
+            .as_ref()
+            .map_or_else(Context::current, TraceCarrier::parent);
+        let span = global::tracer("schedlock").start_with_context("schedlock.execute", &parent);
+        parent.with_span(span)
+    };
     #[cfg(feature = "opentelemetry")]
     let work = work.with_context(context.clone());
     let result = work.await;
@@ -984,7 +1117,7 @@ async fn execute(
         span.end();
     }
     #[cfg(not(feature = "opentelemetry"))]
-    let _ = route;
+    let _ = (route, trace_context);
     result
 }
 

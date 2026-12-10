@@ -261,9 +261,40 @@ pub struct Trigger {
     pub retry: RetryPolicy,
     #[serde(default)]
     pub priority: Priority,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) trace_context: Option<TraceCarrier>,
+}
+
+/// W3C traceparent and tracestate only. Baggage is never persisted.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TraceCarrier(std::collections::HashMap<String, String>);
+
+#[cfg(feature = "opentelemetry")]
+impl TraceCarrier {
+    pub(crate) fn parent(&self) -> opentelemetry::Context {
+        use opentelemetry::propagation::TextMapPropagator;
+        opentelemetry_sdk::propagation::TraceContextPropagator::new()
+            .extract_with_context(&opentelemetry::Context::new(), &self.0)
+    }
 }
 
 impl Trigger {
+    /// Capture the current producer span for this trigger, including outbox delivery.
+    #[cfg(feature = "opentelemetry")]
+    #[must_use]
+    pub fn with_current_trace(mut self) -> Self {
+        use opentelemetry::propagation::TextMapPropagator;
+        let mut headers = std::collections::HashMap::new();
+        opentelemetry_sdk::propagation::TraceContextPropagator::new().inject(&mut headers);
+        self.trace_context = (!headers.is_empty()).then_some(TraceCarrier(headers));
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn trace_context(&self) -> Option<TraceCarrier> {
+        self.trace_context.clone()
+    }
+
     pub fn new(handler: impl Into<String>, schedule: Schedule) -> Self {
         Self {
             id: Uuid::now_v7(),
@@ -274,6 +305,7 @@ impl Trigger {
             grace: Duration::from_secs(1),
             retry: RetryPolicy::default(),
             priority: Priority::Normal,
+            trace_context: None,
         }
     }
 
