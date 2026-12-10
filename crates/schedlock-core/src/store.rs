@@ -86,6 +86,61 @@ pub enum Update {
     Permanent(String),
 }
 
+/// Payload-free state used by SQL backends for fenced success writes.
+#[doc(hidden)]
+pub struct LeaseState {
+    pub id: Uuid,
+    pub state: State,
+    pub scheduled_at: Timestamp,
+    pub available_at: Timestamp,
+    pub resume_at: Option<Timestamp>,
+    pub lease_id: Option<Uuid>,
+    pub locked_until: Option<Timestamp>,
+    pub retries: u32,
+    pub last_error: Option<String>,
+}
+
+impl From<Record> for LeaseState {
+    fn from(r: Record) -> Self {
+        Self {
+            id: r.trigger.id,
+            state: r.state,
+            scheduled_at: r.scheduled_at,
+            available_at: r.available_at,
+            resume_at: r.resume_at,
+            lease_id: r.lease_id,
+            locked_until: r.locked_until,
+            retries: r.retries,
+            last_error: r.last_error,
+        }
+    }
+}
+
+impl LeaseState {
+    pub fn complete(&mut self, lease: Lease, now: Timestamp) -> Result<Event> {
+        if self.state != State::Running
+            || self.id != lease.id
+            || self.lease_id != Some(lease.token)
+            || self.locked_until.is_none_or(|t| t <= now)
+        {
+            return Err(SchedError::LeaseLost);
+        }
+        let event = Event::new(now, self.scheduled_at, self.retries, EventKind::Succeeded);
+        self.lease_id = None;
+        self.locked_until = None;
+        if let Some(next) = self.resume_at.take() {
+            self.scheduled_at = next;
+            self.available_at = next;
+            self.retries = 0;
+            self.last_error = None;
+            self.state = State::Pending;
+        } else {
+            self.state = State::Completed;
+        }
+        Ok(event)
+    }
+}
+
 impl Record {
     /// # Errors
     /// Rejects invalid definitions before persistence.
@@ -367,6 +422,16 @@ impl JobStore for MemoryStore {
         let now = truncate((self.clock)());
         validate_claim(now, ttl)?;
         let route = &worker.route;
+        if let Some(token) = worker.partition_token()
+            && !data
+                .partitions
+                .get(&(route.queue().to_owned(), route.partition()))
+                .is_some_and(|(owner, current, until)| {
+                    owner == worker.name() && *current == token && *until > now
+                })
+        {
+            return Err(SchedError::LeaseLost);
+        }
         let cap = *data
             .queues
             .get(route.queue())
@@ -442,6 +507,10 @@ impl JobStore for MemoryStore {
 
 #[async_trait]
 impl AdminStore for MemoryStore {
+    async fn retention_time(&self) -> Result<Timestamp> {
+        Ok(truncate((self.clock)()))
+    }
+
     async fn administer(&self, id: Uuid, command: Command) -> Result<()> {
         let mut data = self.data.lock().await;
         let (row, control) = data
@@ -610,6 +679,19 @@ impl MemoryData {
 
 #[async_trait]
 impl OutboxStore for MemoryStore {
+    async fn validate_destination(&self, destination: &Route) -> Result<()> {
+        if !self
+            .data
+            .lock()
+            .await
+            .queues
+            .contains_key(destination.queue())
+        {
+            return Err(SchedError::Invalid("unknown queue"));
+        }
+        Ok(())
+    }
+
     async fn dispatch(&self, lease: Lease, destination: &Route) -> Result<Uuid> {
         let mut data = self.data.lock().await;
         let mut row = data

@@ -129,6 +129,8 @@ pub struct Scheduler {
     handlers: HashMap<String, Handler>,
     resilience: Resilience,
     cancellation_grace: Duration,
+    drain_timeout: Duration,
+    write_timeout: Duration,
     metrics: Metrics,
     worker: Worker,
     batch: bool,
@@ -164,7 +166,9 @@ impl Scheduler {
             config,
             handlers: HashMap::new(),
             resilience: Resilience::default(),
-            cancellation_grace: Duration::from_millis(10),
+            cancellation_grace: Duration::from_millis(100),
+            drain_timeout: Duration::from_secs(30),
+            write_timeout: Duration::from_secs(30),
             metrics: Metrics::default(),
             worker: Worker::default(),
             batch: false,
@@ -206,6 +210,20 @@ impl Scheduler {
         Ok(self)
     }
 
+    /// Bound each final result (including retries) and the entire shutdown drain.
+    /// # Errors
+    /// Rejects zero or unrepresentable timeouts.
+    pub fn with_persistence_limits(mut self, write: Duration, drain: Duration) -> Result<Self> {
+        for d in [write, drain] {
+            if d.is_zero() || Instant::now().checked_add(d).is_none() {
+                return Err(SchedError::Invalid("invalid persistence timeout"));
+            }
+        }
+        self.drain_timeout = drain;
+        self.write_timeout = write;
+        Ok(self)
+    }
+
     /// Set how long cooperative handlers are given to observe cancellation after
     /// an execution timeout or lease revocation before the task is aborted.
     ///
@@ -223,6 +241,14 @@ impl Scheduler {
     pub fn with_worker(mut self, worker: Worker) -> Self {
         self.metrics.set_route(&worker.route);
         self.worker = worker;
+        self
+    }
+
+    /// Require consecutive storage failures before removing readiness.
+    /// The default is one. Draining and fatal failures always clear readiness.
+    #[must_use]
+    pub fn with_readiness_threshold(self, failures: std::num::NonZeroU32) -> Self {
+        self.metrics.set_threshold(failures.get());
         self
     }
 
@@ -257,6 +283,7 @@ impl Scheduler {
                 "partition_count and max_partitions must be positive",
             ));
         }
+        self.metrics.set_dynamic();
         self.dynamic_partitions = Some(DynamicPartitions {
             store,
             partition_count,
@@ -269,12 +296,13 @@ impl Scheduler {
         self.metrics.health()
     }
 
-    /// Install a Unix SIGTERM listener, then drain on termination.
+    /// Install Unix SIGTERM and SIGINT listeners, then drain on termination.
     /// # Errors
     /// Returns listener, worker or persistence errors.
     #[cfg(unix)]
     pub async fn run_until_sigterm(self) -> Result<()> {
         use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt = signal(SignalKind::interrupt()).map_err(SchedError::store)?;
         let mut term = signal(SignalKind::terminate()).map_err(SchedError::store)?;
         let stop = CancellationToken::new();
         let run = self.run(stop.clone());
@@ -282,6 +310,7 @@ impl Scheduler {
         tokio::select! {
             result = &mut run => result,
             _ = term.recv() => {stop.cancel(); run.await}
+            _ = interrupt.recv() => {stop.cancel(); run.await}
         }
     }
 
@@ -318,6 +347,23 @@ impl Scheduler {
     /// # Errors
     /// Returns the first non-lease-loss worker or persistence error after draining the replica.
     pub async fn run(self, stop: CancellationToken) -> Result<()> {
+        let draining = stop.child_token();
+        let limit = self.drain_timeout;
+        let run = self.run_inner(draining.clone());
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            result = &mut run => result,
+            _ = draining.cancelled() => {
+                tokio::time::timeout(limit, run).await.map_err(|elapsed| {
+                    error!(?limit, "shutdown deadline exceeded, abandoning unconfirmed leases");
+                    SchedError::store(elapsed)
+                })?
+            }
+        }
+    }
+
+    async fn run_inner(self, stop: CancellationToken) -> Result<()> {
         if self
             .outbox
             .as_ref()
@@ -326,6 +372,14 @@ impl Scheduler {
             return Err(SchedError::Invalid(
                 "dispatch requires a separate destination queue",
             ));
+        }
+        if let Some(outbox) = &self.outbox {
+            tokio::time::timeout(
+                self.resilience.store_timeout,
+                outbox.store.validate_destination(&outbox.destination),
+            )
+            .await
+            .map_err(SchedError::store)??;
         }
         let _liveness = Running(self.metrics.health());
         self.metrics.set_route(&self.worker.route);
@@ -358,8 +412,15 @@ impl Scheduler {
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
+                Some(result) = writer.join_next(), if !writer.is_empty() => {
+                    error!("completion writer stopped unexpectedly");
+                    failure = Some(result.err().map(SchedError::store)
+                        .unwrap_or(SchedError::Invalid("completion writer stopped")));
+                    break;
+                }
                 Some(result) = workers.join_next(), if !workers.is_empty() => {
                     collect(result, &mut failure);
+                    if failure.is_some() { break; }
                 }
                 _ = sleep_until(next_rebalance), if self.dynamic_partitions.is_some() => {
                     let dp = self.dynamic_partitions.as_ref().unwrap();
@@ -379,33 +440,35 @@ impl Scheduler {
                     match res {
                         Ok(leases) => {
                             owned_partitions.clear();
+                            self.metrics.set_owned(0);
                             for lease in leases {
                                 let route = Route::new(
                                     self.worker.route.queue(),
                                     lease.partition,
                                     self.worker.route.revision(),
                                 )?;
-                                owned_partitions.push(Worker::new(self.worker.name(), route)?);
+                                owned_partitions.push(Worker::new(self.worker.name(), route)?.with_partition_token(lease.token));
                             }
+                            self.metrics.set_owned(owned_partitions.len());
                             if owned_partitions.is_empty() {
                                 // An idle replica is healthy after a successful rebalance.
-                                self.health().available();
+                                self.metrics.store_recovered();
                             }
                             next_rebalance = Instant::now() + self.config.heartbeat_interval;
                             if !owned_partitions.is_empty() && next_poll > Instant::now() {
                                 next_poll = Instant::now();
                             }
                         }
-                        Err(e @ SchedError::Invalid(_)) => {
+                        Err(e) if !e.is_retryable() => {
                             failure.get_or_insert(e);
                             break;
                         }
                         Err(err) => {
                             // Stop claiming from stale assignments until a refresh succeeds.
                             owned_partitions.clear();
+                            self.metrics.set_owned(0);
                             self.metrics.store_error();
-                            self.health().unavailable();
-                            warn!(%err, "partition rebalance failed");
+                            warn!(code=err.diagnostic_code(), "partition rebalance failed");
                             next_rebalance =
                                 Instant::now() + Jitter::Equal.sample(self.config.heartbeat_interval);
                         }
@@ -439,9 +502,7 @@ impl Scheduler {
                     if stop.is_cancelled() {
                         health.draining();
                     } else if batch.is_ok() {
-                        health.available();
-                    } else {
-                        health.unavailable();
+                        self.metrics.store_recovered();
                     }
                     match batch {
                         Ok(claims) => {
@@ -476,6 +537,7 @@ impl Scheduler {
                                     shutdown,
                                     cancellation,
                                     grace: self.cancellation_grace,
+                                    write_timeout: self.write_timeout,
                                 };
                                 workers.spawn(execute(
                                     delivery, self.config, self.resilience, self.metrics.clone(),
@@ -483,15 +545,21 @@ impl Scheduler {
                                 ).instrument(span));
                             }
                         }
-                        Err(e @ SchedError::Invalid(_)) => {
+                        Err(SchedError::LeaseLost) if self.dynamic_partitions.is_some() => {
+                            owned_partitions.clear();
+                            self.metrics.set_owned(0);
+                            next_rebalance = Instant::now();
+                        }
+                        Err(e) if !e.is_retryable() => {
+                            error!(code=e.diagnostic_code(), "claim rejected");
                             failure.get_or_insert(e);
                             break;
                         }
-                        Err(_) => {
+                        Err(err) => {
                             self.metrics.store_error();
                             backoff = backoff.saturating_mul(2).min(cap);
                             let delay = Jitter::Equal.sample(backoff);
-                            error!(?delay, "claim failed, backing off");
+                            error!(code=err.diagnostic_code(), ?delay, "claim failed, backing off");
                             next_poll = Instant::now() + delay;
                         }
                     }
@@ -499,7 +567,9 @@ impl Scheduler {
                 }
             }
         }
+        self.metrics.set_owned(0);
         self.health().draining();
+        stop.cancel();
         if let Some(dp) = &self.dynamic_partitions {
             let _ = tokio::time::timeout(
                 self.resilience.store_timeout,
@@ -537,7 +607,10 @@ fn collect(
             warn!("worker lost lease ownership");
         }
         Err(err) => {
-            error!(%err, "worker failed to persist its result");
+            error!(
+                code = err.diagnostic_code(),
+                "worker failed to persist its result"
+            );
             failure.get_or_insert(err);
         }
     }
@@ -578,15 +651,31 @@ async fn persist(
                     actual = results.len(),
                     "complete_batch returned mismatched result count"
                 );
-                batch.clear();
+                for (_, tx) in batch.drain(..) {
+                    let _ = tx.send(Err(SchedError::Invalid("invalid completion count")));
+                }
             }
-            Ok(Err(err)) => {
-                error!(%err, batch = batch.len(), "complete_batch failed");
-                batch.clear();
-            }
-            Err(_) => {
-                error!(batch = batch.len(), "complete_batch timed out");
-                batch.clear();
+            failed => {
+                let err = match failed {
+                    Ok(Err(err)) => err,
+                    Err(elapsed) => SchedError::store(elapsed),
+                    _ => unreachable!(),
+                };
+                error!(
+                    code = err.diagnostic_code(),
+                    batch = batch.len(),
+                    "completion batch failed"
+                );
+                let code = err.diagnostic_code().to_owned();
+                let retryable = err.is_retryable();
+                let shared = Arc::new(err);
+                for (_, tx) in batch.drain(..) {
+                    let _ = tx.send(Err(SchedError::database(
+                        code.clone(),
+                        retryable,
+                        shared.clone(),
+                    )));
+                }
             }
         }
     }
@@ -606,6 +695,7 @@ struct Delivery {
     shutdown: CancellationToken,
     cancellation: CancellationToken,
     grace: Duration,
+    write_timeout: Duration,
 }
 
 async fn execute(
@@ -617,6 +707,7 @@ async fn execute(
         shutdown,
         cancellation,
         grace,
+        write_timeout,
     }: Delivery,
     config: Config,
     limits: Resilience,
@@ -720,9 +811,14 @@ async fn execute(
                         Ok(Err(SchedError::LeaseLost)) => {
                             return revoke(&lease_lost, &cancellation, &mut task, grace).await;
                         }
-                        _ => {
+                        failed => {
+                            let err = failed.map_err(SchedError::store).and_then(|r| r).unwrap_err();
                             metrics.renew_error();
-                            warn!("heartbeat failed");
+                            warn!(code=err.diagnostic_code(), "heartbeat failed");
+                            if !err.is_retryable() {
+                                let _ = revoke(&lease_lost, &cancellation, &mut task, grace).await;
+                                return Err(err);
+                            }
                             let remaining = deadline.saturating_duration_since(Instant::now());
                             let retry = config.heartbeat_interval.min(remaining / 2).max(Duration::from_millis(10));
                             heartbeat = Instant::now() + Jitter::Equal.sample(retry);
@@ -732,107 +828,104 @@ async fn execute(
             }
         };
         cancellation.cancel();
-        let mut delay = Duration::from_millis(25);
-        // Retry the same fenced write, never the handler. An ambiguous commit may
-        // produce LeaseLost, which must not be reported as a confirmed success.
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(SchedError::LeaseLost);
-            }
-            let result = match &outcome {
-                Ok(()) => {
-                    if let Some(outbox) = &outbox {
-                        let write = outbox.store.dispatch(lease, &outbox.destination);
-                        tokio::time::timeout_at(deadline.min(now + limits.store_timeout), write)
-                            .await
-                            .map_err(SchedError::store)
-                            .and_then(|r| r)
-                            .map(|_| ())
-                    } else if let Some(sender) = &completions {
-                        let (tx, rx) = tokio::sync::oneshot::channel();
-                        match tokio::time::timeout_at(
-                            deadline.min(now + limits.store_timeout),
-                            sender.send((lease, tx)),
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => match tokio::time::timeout_at(deadline, rx).await {
-                                Ok(received) => received.map_err(SchedError::store).and_then(|r| r),
-                                Err(_) => return Err(SchedError::LeaseLost),
-                            },
-                            Ok(Err(err)) => Err(SchedError::store(err)),
-                            Err(err) => Err(SchedError::store(err)),
+        if Instant::now() >= deadline {
+            return Err(SchedError::LeaseLost);
+        }
+        // Keep the same fenced write alive across heartbeats, even during queue
+        // backpressure. An uncertain commit must never cause a local handler rerun.
+        let persist = async {
+            let mut delay = Duration::from_millis(25);
+            for attempt in 1..=8 {
+                let write = async {
+                    match &outcome {
+                        Ok(()) => match &outbox {
+                            Some(o) => o.store.dispatch(lease, &o.destination).await.map(|_| ()),
+                            None => store.complete_trigger(lease).await,
+                        },
+                        Err(JobError::Transient(msg)) => {
+                            store.fail_trigger(lease, msg.clone()).await
                         }
-                    } else {
-                        let write = store.complete_trigger(lease);
-                        tokio::time::timeout_at(deadline.min(now + limits.store_timeout), write)
-                            .await
-                            .map_err(SchedError::store)
-                            .and_then(|r| r)
+                        Err(JobError::Permanent(msg)) => {
+                            store.update(lease, Update::Permanent(msg.clone())).await
+                        }
                     }
-                }
-                Err(JobError::Transient(message)) => {
-                    let write = store.fail_trigger(lease, message.clone());
-                    tokio::time::timeout_at(deadline.min(now + limits.store_timeout), write)
+                };
+                let result = if let Some(sender) = &completions
+                    && outcome.is_ok()
+                {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    sender
+                        .send((lease, tx))
+                        .await
+                        .map_err(|_| SchedError::Invalid("completion writer closed"))?;
+                    rx.await
+                        .map_err(|_| SchedError::Invalid("completion writer stopped"))?
+                } else {
+                    tokio::time::timeout(limits.store_timeout, write)
                         .await
                         .map_err(SchedError::store)
                         .and_then(|r| r)
-                }
-                Err(JobError::Permanent(message)) => {
-                    let write = store.update(lease, Update::Permanent(message.clone()));
-                    tokio::time::timeout_at(deadline.min(now + limits.store_timeout), write)
-                        .await
-                        .map_err(SchedError::store)
-                        .and_then(|r| r)
-                }
-            };
-            match result {
-                Err(SchedError::Store(_)) => {
-                    metrics.write_error();
-                    let retry_at = Instant::now() + Jitter::Equal.sample(delay);
-                    delay = (delay * 2).min(Duration::from_secs(1));
-                    sleep_until(deadline.min(heartbeat).min(retry_at)).await;
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return Err(SchedError::LeaseLost);
-                    }
-                    if now >= heartbeat {
-                        let sent = now;
-                        let until = deadline.min(sent + limits.store_timeout);
-                        let renewal = tokio::time::timeout_at(
-                            until,
-                            store.extend_lease(lease, config.lease_duration),
-                        )
-                        .await;
-                        match renewal {
-                            Ok(Ok(())) => {
-                                metrics.store_recovered();
-                                deadline = sent + config.lease_duration;
-                                heartbeat = sent + config.heartbeat_interval;
-                            }
-                            Ok(Err(SchedError::LeaseLost)) => return Err(SchedError::LeaseLost),
-                            _ => {
-                                metrics.renew_error();
-                                warn!("heartbeat failed during final write retry");
-                                let remaining = deadline.saturating_duration_since(Instant::now());
-                                let retry = config
-                                    .heartbeat_interval
-                                    .min(remaining / 2)
-                                    .max(Duration::from_millis(10));
-                                heartbeat = Instant::now() + Jitter::Equal.sample(retry);
-                                if Instant::now() < retry_at {
-                                    sleep_until(deadline.min(retry_at)).await;
-                                }
-                            }
-                        }
-                    }
-                }
-                other => {
-                    if other.is_ok() {
+                };
+                match result {
+                    Ok(()) => {
                         metrics.store_recovered();
+                        return Ok(());
                     }
-                    return other;
+                    Err(SchedError::LeaseLost) => return Err(SchedError::LeaseLost),
+                    Err(err) => {
+                        metrics.write_error();
+                        warn!(code = err.diagnostic_code(), attempt, "final write failed");
+                        if !err.is_retryable() || attempt == 8 {
+                            return Err(err);
+                        }
+                        tokio::time::sleep(Jitter::Equal.sample(delay)).await;
+                        delay = (delay * 2).min(Duration::from_secs(1));
+                    }
+                }
+            }
+            unreachable!()
+        };
+        let persist = tokio::time::timeout(write_timeout, persist);
+        tokio::pin!(persist);
+        loop {
+            tokio::select! {
+                biased;
+                _ = sleep_until(deadline) => return Err(SchedError::LeaseLost),
+                result = &mut persist => return result.map_err(SchedError::store)?,
+                _ = sleep_until(heartbeat) => {}
+            }
+            let sent = Instant::now();
+            let renew = tokio::time::timeout_at(
+                deadline.min(sent + limits.store_timeout),
+                store.extend_lease(lease, config.lease_duration),
+            );
+            let renewal = tokio::select! {
+                biased;
+                result = &mut persist => return result.map_err(SchedError::store)?,
+                result = renew => result.map_err(SchedError::store).and_then(|r| r),
+            };
+            match renewal {
+                Ok(()) => {
+                    metrics.store_recovered();
+                    deadline = sent + config.lease_duration;
+                    heartbeat = sent + config.heartbeat_interval;
+                }
+                Err(SchedError::LeaseLost) => return Err(SchedError::LeaseLost),
+                Err(err) => {
+                    metrics.renew_error();
+                    warn!(
+                        code = err.diagnostic_code(),
+                        "heartbeat failed during final write"
+                    );
+                    if !err.is_retryable() {
+                        return Err(err);
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let retry = config
+                        .heartbeat_interval
+                        .min(remaining / 2)
+                        .max(Duration::from_millis(10));
+                    heartbeat = Instant::now() + Jitter::Equal.sample(retry);
                 }
             }
         }

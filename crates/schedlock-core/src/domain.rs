@@ -51,13 +51,49 @@ pub enum SchedError {
     Store(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
+#[derive(Debug, Error)]
+#[error("database error {code}")]
+struct DatabaseFailure {
+    code: String,
+    retryable: bool,
+    #[source]
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
+
 impl SchedError {
+    /// Preserve the driver error without including its message in scheduler logs.
+    #[doc(hidden)]
+    pub fn database(
+        code: String,
+        retryable: bool,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::store(DatabaseFailure {
+            code,
+            retryable,
+            source: Box::new(source),
+        })
+    }
+
+    pub fn diagnostic_code(&self) -> &str {
+        match self {
+            Self::Invalid(_) => "invalid",
+            Self::Cron(_) => "cron",
+            Self::LeaseLost => "lease_lost",
+            Self::Duplicate => "duplicate",
+            Self::Store(e) if e.is::<tokio::time::error::Elapsed>() => "timeout",
+            Self::Store(e) => e
+                .downcast_ref::<DatabaseFailure>()
+                .map_or("store", |db| db.code.as_str()),
+        }
+    }
+
     pub fn store(error: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self::Store(Box::new(error))
     }
 
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::Store(_))
+        matches!(self, Self::Store(e) if e.downcast_ref::<DatabaseFailure>().is_none_or(|db| db.retryable))
     }
 }
 
@@ -315,7 +351,7 @@ impl Trigger {
         if self.handler.trim().is_empty()
             || self.handler.len() > MAX_HANDLER_LEN
             || self.handler.contains('\0')
-            || estimated_json_bytes(&self.payload) > DEFAULT_MAX_PAYLOAD_BYTES
+            || !payload_fits(&self.payload)
             || self.retry.max_retries > i32::MAX as u32
             || self.retry.base > self.retry.cap
             || self.retry.cap > MAX_RETRY_CAP
@@ -330,23 +366,20 @@ impl Trigger {
     }
 }
 
-fn estimated_json_bytes(value: &JobPayload) -> usize {
-    match value {
-        JobPayload::Null => 4,
-        JobPayload::Bool(true) => 4,
-        JobPayload::Bool(false) => 5,
-        JobPayload::Number(_) => 20,
-        JobPayload::String(s) => s.len() + 2,
-        JobPayload::Array(items) => {
-            2 + items.iter().map(estimated_json_bytes).sum::<usize>()
-                + items.len().saturating_sub(1)
+fn payload_fits(value: &JobPayload) -> bool {
+    // Count encoded bytes, including escapes, without allocating a second payload.
+    struct Budget(usize);
+    impl std::io::Write for Budget {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or(std::io::ErrorKind::InvalidData)?;
+            Ok(bytes.len())
         }
-        JobPayload::Object(map) => {
-            2 + map
-                .iter()
-                .map(|(k, v)| k.len() + 3 + estimated_json_bytes(v))
-                .sum::<usize>()
-                + map.len().saturating_sub(1)
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
     }
+    serde_json::to_writer(Budget(DEFAULT_MAX_PAYLOAD_BYTES), value).is_ok()
 }

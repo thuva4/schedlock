@@ -647,7 +647,16 @@ async fn final_write_retries_renew_lease() {
     assert!(text.contains("schedlock_lease_losses_total 0\n"), "{text}");
 }
 
+#[derive(Clone, Copy)]
+enum BatchBehavior {
+    Delay,
+    Panic,
+    Retry,
+    Reject,
+}
+
 struct SlowBatchStore {
+    behavior: BatchBehavior,
     data: MemoryStore,
     batches: AtomicUsize,
 }
@@ -667,8 +676,12 @@ impl JobStore for SlowBatchStore {
         self.data.update(lease, update).await
     }
     async fn complete_batch(&self, leases: &[Lease]) -> Result<Vec<Result<()>>> {
-        if self.batches.fetch_add(1, SeqCst) < 2 {
-            sleep(Duration::from_millis(70)).await;
+        self.batches.fetch_add(1, SeqCst);
+        match self.behavior {
+            BatchBehavior::Delay => sleep(Duration::from_millis(70)).await,
+            BatchBehavior::Panic => panic!("injected writer failure"),
+            BatchBehavior::Retry => return Err(offline()),
+            BatchBehavior::Reject => return Err(SchedError::Invalid("rejected")),
         }
         self.data.complete_batch(leases).await
     }
@@ -677,6 +690,7 @@ impl JobStore for SlowBatchStore {
 #[tokio::test]
 async fn batched_completion_waits_past_store_timeout_without_duplicate_lease_loss() {
     let store = Arc::new(SlowBatchStore {
+        behavior: BatchBehavior::Delay,
         data: MemoryStore::default(),
         batches: AtomicUsize::new(0),
     });
@@ -693,8 +707,8 @@ async fn batched_completion_waits_past_store_timeout_without_duplicate_lease_los
         Config {
             concurrency: 2,
             poll_interval: Duration::from_millis(10),
-            heartbeat_interval: Duration::from_millis(400),
-            lease_duration: SECOND * 2,
+            heartbeat_interval: Duration::from_millis(25),
+            lease_duration: Duration::from_millis(110),
         },
     )
     .unwrap()
@@ -1115,4 +1129,149 @@ async fn a_failing_partition_does_not_strand_an_existing_claim() {
         store.get(id).await.unwrap().unwrap().state,
         State::Completed
     );
+}
+
+#[tokio::test]
+async fn failed_writer_and_final_write_errors_stop_admission_without_replaying_handlers() {
+    for behavior in [
+        BatchBehavior::Panic,
+        BatchBehavior::Retry,
+        BatchBehavior::Reject,
+    ] {
+        let store = Arc::new(SlowBatchStore {
+            behavior,
+            data: MemoryStore::default(),
+            batches: AtomicUsize::new(0),
+        });
+        let job = Trigger::once("work", Utc::now());
+        let id = job.id;
+        store.insert(job).await.unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let mut s = Scheduler::new(
+            store.clone(),
+            Config {
+                heartbeat_interval: Duration::from_millis(20),
+                lease_duration: Duration::from_millis(200),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_completion_batching()
+        .with_persistence_limits(Duration::from_millis(350), SECOND)
+        .unwrap();
+        let health = s.health();
+        s.register("work", move |_| {
+            observed.fetch_add(1, SeqCst);
+            async { Ok(()) }
+        });
+        let result = timeout(SECOND * 2, s.run(CancellationToken::new()))
+            .await
+            .unwrap();
+        assert!(result.is_err());
+        assert!(!health.is_live());
+        assert_eq!(calls.load(SeqCst), 1);
+        if matches!(behavior, BatchBehavior::Retry) {
+            assert!(store.batches.load(SeqCst) > 1);
+        } else {
+            assert_eq!(store.batches.load(SeqCst), 1);
+        }
+        assert_eq!(store.get(id).await.unwrap().unwrap().state, State::Running);
+    }
+}
+
+#[tokio::test]
+async fn shutdown_is_bounded_even_with_a_stuck_handler() {
+    let store = Arc::new(MemoryStore::default());
+    store
+        .insert(Trigger::once("stuck", Utc::now()))
+        .await
+        .unwrap();
+    let stop = CancellationToken::new();
+    let cancel = stop.clone();
+    let mut s = Scheduler::new(store, Config::default())
+        .unwrap()
+        .with_persistence_limits(SECOND, Duration::from_millis(50))
+        .unwrap();
+    let health = s.health();
+    s.register("stuck", move |_| {
+        cancel.cancel();
+        std::future::pending()
+    });
+    let err = timeout(SECOND, s.run(stop)).await.unwrap().unwrap_err();
+    assert_eq!(err.diagnostic_code(), "timeout");
+    assert!(!health.is_live());
+}
+
+#[tokio::test]
+async fn retention_uses_the_store_clock_and_payload_limits_include_escapes() {
+    let now = Utc::now() - Duration::from_secs(8 * 86400);
+    let store = MemoryStore::with_clock(move || now);
+    assert!(
+        store
+            .insert(Trigger::once("large", now).payload("\\".repeat(800_000)))
+            .await
+            .is_err()
+    );
+    let job = Trigger::once("work", now - SECOND);
+    store.insert(job).await.unwrap();
+    let claim = store
+        .claim_due_triggers(1, SECOND)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    store.complete_trigger(claim.lease).await.unwrap();
+    assert_eq!(
+        run_retention_sweep(&store, &RetentionConfig::default())
+            .await
+            .unwrap()
+            .triggers_purged,
+        0
+    );
+}
+
+#[tokio::test]
+async fn registry_coalesces_routes_and_ignores_duplicate_handles() {
+    let registry = MetricsRegistry::new();
+    for _ in 0..2 {
+        let store = Arc::new(MemoryStore::default());
+        store
+            .insert(Trigger::once("work", Utc::now()))
+            .await
+            .unwrap();
+        let mut scheduler = Scheduler::new(store.clone(), Config::default())
+            .unwrap()
+            .with_dynamic_partitions(store, 2, 2)
+            .unwrap();
+        registry.register(scheduler.metrics());
+        registry.register(scheduler.metrics());
+        let stop = CancellationToken::new();
+        let cancel = stop.clone();
+        scheduler.register("work", move |_| {
+            cancel.cancel();
+            async { Ok(()) }
+        });
+        timeout(SECOND, scheduler.run(stop)).await.unwrap().unwrap();
+    }
+    let text = registry.prometheus();
+    let mut series = std::collections::HashSet::new();
+    for line in text.lines().filter(|line| !line.starts_with('#')) {
+        assert!(
+            series.insert(line.split_whitespace().next().unwrap()),
+            "{line}"
+        );
+    }
+    for name in [
+        "claims_total",
+        "execution_seconds_count",
+        "start_lag_seconds_count",
+    ] {
+        assert!(
+            text.contains(&format!(
+                "schedlock_{name}{{queue=\"default\",partition=\"dynamic\"}} 2"
+            )),
+            "{text}"
+        );
+    }
 }

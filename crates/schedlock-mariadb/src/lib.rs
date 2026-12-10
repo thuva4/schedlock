@@ -63,14 +63,9 @@ impl MariaDbStore {
         self
     }
 
-    /// Connect with a 5-second pool acquisition timeout and server-side statement,
-    /// InnoDB lock-wait, and idle-transaction timeouts (`30s`, `5s`, `15s`).
-    ///
-    /// # Errors
-    /// Returns a store error if the URL is invalid or the connection cannot be established.
-    pub async fn connect(url: &str) -> Result<Self> {
-        let options = MySqlConnectOptions::from_str(url).map_err(SchedError::store)?;
-        let pool = MySqlPoolOptions::new()
+    /// Customize pool sizing and lifetime while keeping session timeouts.
+    pub fn pool_options() -> MySqlPoolOptions {
+        MySqlPoolOptions::new()
             .acquire_timeout(Duration::from_secs(5))
             .after_connect(|conn, _meta| {
                 Box::pin(async move {
@@ -84,9 +79,19 @@ impl MariaDbStore {
                     Ok(())
                 })
             })
+    }
+
+    /// Connect with a 5-second pool acquisition timeout and server-side statement,
+    /// InnoDB lock-wait, and idle-transaction timeouts (`30s`, `5s`, `15s`).
+    ///
+    /// # Errors
+    /// Returns a store error if the URL is invalid or the connection cannot be established.
+    pub async fn connect(url: &str) -> Result<Self> {
+        let options = MySqlConnectOptions::from_str(url).map_err(SchedError::store)?;
+        let pool = Self::pool_options()
             .connect_with(options)
             .await
-            .map_err(SchedError::store)?;
+            .map_err(db_error)?;
         Ok(Self::new(pool))
     }
 
@@ -107,7 +112,7 @@ impl MariaDbStore {
                 .bind(queue)
                 .fetch_optional(&self.pool)
                 .await
-                .map_err(SchedError::store)?
+                .map_err(db_error)?
                 .ok_or(SchedError::Invalid("unknown queue"))?;
         self.queues
             .write()
@@ -117,19 +122,35 @@ impl MariaDbStore {
     }
 }
 
-fn is_transient_maria(err: &SchedError) -> bool {
-    let SchedError::Store(source) = err else {
-        return false;
+fn db_error(err: sqlx::Error) -> SchedError {
+    let Some(db) = err.as_database_error() else {
+        return match err {
+            sqlx::Error::Configuration(_)
+            | sqlx::Error::ColumnNotFound(_)
+            | sqlx::Error::ColumnDecode { .. }
+            | sqlx::Error::Decode(_)
+            | sqlx::Error::Encode(_) => {
+                SchedError::database("schema_or_configuration".into(), false, err)
+            }
+            _ => SchedError::store(err),
+        };
     };
-    source
-        .downcast_ref::<sqlx::Error>()
-        .and_then(|e| e.as_database_error())
-        .is_some_and(|db| {
-            db.code().as_deref() == Some("40001")
-                || db
-                    .try_downcast_ref::<MySqlDatabaseError>()
-                    .is_some_and(|m| matches!(m.number(), 1213 | 1205))
-        })
+    let number = db
+        .try_downcast_ref::<MySqlDatabaseError>()
+        .map_or(0, |e| e.number());
+    let code = number.to_string();
+    let permanent = matches!(
+        db.code().as_deref().and_then(|s| s.get(..2)),
+        Some("22" | "23" | "28" | "42" | "0A")
+    ) || matches!(
+        number,
+        1044 | 1045 | 1049 | 1054 | 1142 | 1146 | 1264 | 1366 | 1406 | 1451 | 1452 | 4025
+    );
+    SchedError::database(code, !permanent, err)
+}
+
+fn is_transient_maria(err: &SchedError) -> bool {
+    matches!(err.diagnostic_code(), "1213" | "1205")
 }
 
 async fn retry_transient<T, F, Fut>(mut op: F) -> Result<T>
@@ -214,7 +235,7 @@ async fn write_locked(conn: &mut MySqlConnection, row: &Record) -> Result<()> {
     .bind(row.trigger.id.to_string())
     .execute(conn)
     .await
-    .map_err(SchedError::store)?;
+    .map_err(db_error)?;
     Ok(())
 }
 
@@ -259,7 +280,7 @@ impl JobStore for MariaDbStore {
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await
-            .map_err(SchedError::store)?
+            .map_err(db_error)?
             .map(Record::try_from)
             .transpose()
     }
@@ -298,18 +319,18 @@ impl MariaDbStore {
             .bind(route.queue())
             .fetch_one(&self.pool)
             .await
-            .map_err(SchedError::store)?;
+            .map_err(db_error)?;
             if active >= cap {
                 return Ok(Vec::new());
             }
         }
         // Range scans at REPEATABLE READ can gap-lock concurrent inserts.
-        let mut conn = self.pool.acquire().await.map_err(SchedError::store)?;
+        let mut conn = self.pool.acquire().await.map_err(db_error)?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *conn)
             .await
-            .map_err(SchedError::store)?;
-        let mut tx = conn.begin().await.map_err(SchedError::store)?;
+            .map_err(db_error)?;
+        let mut tx = conn.begin().await.map_err(db_error)?;
         // Limited queues serialize admissions and renewals. No queue mutex
         // is needed for the immutable, unlimited default or cap=0 queues.
         let (limit, pre_at) = if cap == 0 {
@@ -321,7 +342,7 @@ impl MariaDbStore {
             .bind(route.queue())
             .fetch_one(&mut *tx)
             .await
-            .map_err(SchedError::store)?;
+            .map_err(db_error)?;
             let active: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM schedlock_triggers WHERE queue_name=? AND locked_until>?",
             )
@@ -329,12 +350,25 @@ impl MariaDbStore {
             .bind(at)
             .fetch_one(&mut *tx)
             .await
-            .map_err(SchedError::store)?;
+            .map_err(db_error)?;
             (i64::from(limit).min((cap - active).max(0)) as u32, Some(at))
         };
         if limit == 0 {
-            tx.rollback().await.map_err(SchedError::store)?;
+            tx.rollback().await.map_err(db_error)?;
             return Ok(Vec::new());
+        }
+        if let Some(token) = worker.partition_token() {
+            let until: Option<Timestamp> = sqlx::query_scalar(
+                "SELECT locked_until FROM schedlock_partitions WHERE queue_name=? AND partition_id=? AND owner=? AND lease_token=? LOCK IN SHARE MODE")
+                .bind(route.queue()).bind(i32::from(route.partition())).bind(worker.name()).bind(token.to_string())
+                .fetch_optional(&mut *tx).await.map_err(db_error)?;
+            let now: Timestamp = sqlx::query_scalar("SELECT UTC_TIMESTAMP(6)")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_error)?;
+            if until.is_none_or(|expiry| expiry <= now) {
+                return Err(SchedError::LeaseLost);
+            }
         }
         let rows = if let Some(at) = pre_at {
             sqlx::query(
@@ -351,7 +385,7 @@ impl MariaDbStore {
             .bind(i64::from(limit))
             .fetch_all(&mut *tx)
             .await
-            .map_err(SchedError::store)?
+            .map_err(db_error)?
         } else {
             sqlx::query(
                 "SELECT *, UTC_TIMESTAMP(6) AS _now FROM schedlock_triggers FORCE INDEX (schedlock_due)
@@ -365,10 +399,10 @@ impl MariaDbStore {
             .bind(i64::from(limit))
             .fetch_all(&mut *tx)
             .await
-            .map_err(SchedError::store)?
+            .map_err(db_error)?
         };
         if rows.is_empty() {
-            tx.rollback().await.map_err(SchedError::store)?;
+            tx.rollback().await.map_err(db_error)?;
             return Ok(Vec::new());
         }
         let at: Timestamp = match pre_at {
@@ -392,7 +426,7 @@ impl MariaDbStore {
             let event = match decoded {
                 Ok((row, claim, event)) => {
                     claims.extend(claim);
-                    changes.push((row, event));
+                    changes.push((LeaseState::from(row), event));
                     continue;
                 }
                 Err(_) => {
@@ -404,7 +438,7 @@ impl MariaDbStore {
                     .bind(&id)
                     .execute(&mut *tx)
                     .await
-                    .map_err(SchedError::store)?;
+                    .map_err(db_error)?;
                     Event::new(
                         at,
                         raw.try_get("scheduled_at").map_err(SchedError::store)?,
@@ -419,36 +453,59 @@ impl MariaDbStore {
             }
         }
         write_batch(&mut tx, &changes, Some(worker.name()), self.history).await?;
-        tx.commit().await.map_err(SchedError::store)?;
+        tx.commit().await.map_err(db_error)?;
         Ok(claims)
     }
 
     async fn update_once(&self, lease: Lease, update: Update) -> Result<()> {
-        let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
-        let raw = sqlx::query(
-            "SELECT *, UTC_TIMESTAMP(6) AS _now FROM schedlock_triggers WHERE id = ? FOR UPDATE",
-        )
-        .bind(lease.id.to_string())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(SchedError::store)?
-        .ok_or(SchedError::LeaseLost)?;
-        let mut at: Timestamp = raw.try_get("_now").map_err(SchedError::store)?;
-        if matches!(update, Update::Renew(_)) {
-            // SQLx exposes the ascii_bin queue name as VARBINARY.
-            let bytes: &[u8] = raw.try_get("queue_name").map_err(SchedError::store)?;
-            let queue = std::str::from_utf8(bytes).map_err(SchedError::store)?;
-            if self.queue_cap(queue).await? > 0 {
-                // An uncommitted extension must not make an expired slot appear free.
-                at = sqlx::query_scalar(
-                    "SELECT UTC_TIMESTAMP(6) FROM schedlock_queues WHERE name=? FOR UPDATE",
+        if matches!(update, Update::Complete) {
+            return self
+                .complete_batch_once(&[lease])
+                .await?
+                .pop()
+                .ok_or(SchedError::LeaseLost)?;
+        }
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let key = lease.id.to_string();
+        if let Update::Renew(ttl) = update {
+            // Lock first. Sample database time after any waits, including cap admission.
+            let queue: String = sqlx::query_scalar(
+                "SELECT CONVERT(queue_name USING utf8mb4) FROM schedlock_triggers WHERE id=? AND state='Running' AND lease_id=? FOR UPDATE")
+                .bind(&key).bind(lease.token.to_string()).fetch_optional(&mut *tx).await.map_err(db_error)?
+                .ok_or(SchedError::LeaseLost)?;
+            let unlimited = self.queues.read().unwrap().get(&queue) == Some(&0);
+            if !unlimited {
+                sqlx::query(
+                    "SELECT name FROM schedlock_queues WHERE name=? AND max_active > 0 FOR UPDATE",
                 )
                 .bind(queue)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_error)?;
+            }
+            let at: Timestamp = sqlx::query_scalar("SELECT UTC_TIMESTAMP(6)")
                 .fetch_one(&mut *tx)
                 .await
-                .map_err(SchedError::store)?;
+                .map_err(db_error)?;
+            validate_claim(at, ttl)?;
+            let until = at + chrono::TimeDelta::microseconds(ttl.as_micros() as i64);
+            let rows = sqlx::query("UPDATE schedlock_triggers SET locked_until=GREATEST(locked_until, ?) WHERE id=? AND locked_until>?")
+                .bind(until).bind(key).bind(at).execute(&mut *tx).await.map_err(db_error)?.rows_affected();
+            if rows == 0 {
+                return Err(SchedError::LeaseLost);
             }
+            return tx.commit().await.map_err(db_error);
         }
+        let raw = sqlx::query("SELECT * FROM schedlock_triggers WHERE id = ? FOR UPDATE")
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?
+            .ok_or(SchedError::LeaseLost)?;
+        let at: Timestamp = sqlx::query_scalar("SELECT UTC_TIMESTAMP(6)")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_error)?;
         let mut record = Record::try_from(Row::from_row(&raw).map_err(SchedError::store)?)?;
         if let Some(event) = record.update_event(lease, at, update, self.jitter)?
             && self.history
@@ -456,7 +513,7 @@ impl MariaDbStore {
             log_event(&mut tx, &lease.id.to_string(), &event).await?;
         }
         write_locked(&mut tx, &record).await?;
-        tx.commit().await.map_err(SchedError::store)
+        tx.commit().await.map_err(db_error)
     }
 
     async fn complete_batch_once(&self, leases: &[Lease]) -> Result<Vec<Result<()>>> {
@@ -466,9 +523,9 @@ impl MariaDbStore {
         if leases.len() > 512 {
             return Err(SchedError::Invalid("batch exceeds 512 leases"));
         }
-        let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
         let mut select = sqlx::QueryBuilder::<sqlx::MySql>::new(
-            "SELECT *, UTC_TIMESTAMP(6) AS _now FROM schedlock_triggers WHERE id IN (",
+            "SELECT id, state, scheduled_at, available_at, resume_at, lease_id, locked_until, retries, last_error FROM schedlock_triggers WHERE id IN (",
         );
         let mut ids = select.separated(",");
         for lease in leases {
@@ -480,23 +537,48 @@ impl MariaDbStore {
             .persistent(false)
             .fetch_all(&mut *tx)
             .await
-            .map_err(SchedError::store)?;
+            .map_err(db_error)?;
         if raw_rows.is_empty() {
-            tx.rollback().await.map_err(SchedError::store)?;
+            tx.rollback().await.map_err(db_error)?;
             return Ok(leases.iter().map(|_| Err(SchedError::LeaseLost)).collect());
         }
-        let at: Timestamp = raw_rows[0].try_get("_now").map_err(SchedError::store)?;
+        let at: Timestamp = sqlx::query_scalar("SELECT UTC_TIMESTAMP(6)")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_error)?;
         let mut rows = HashMap::new();
         let mut corrupt = HashSet::new();
         for raw in raw_rows {
             let id_str: String = raw.try_get("id").map_err(SchedError::store)?;
             let id = Uuid::parse_str(&id_str).map_err(SchedError::store)?;
-            match Row::from_row(&raw)
-                .map_err(SchedError::store)
-                .and_then(Record::try_from)
-            {
+            let decode = || -> Result<LeaseState> {
+                Ok(LeaseState {
+                    id,
+                    state: raw
+                        .try_get::<String, _>("state")
+                        .map_err(db_error)?
+                        .parse()?,
+                    scheduled_at: raw.try_get("scheduled_at").map_err(db_error)?,
+                    available_at: raw.try_get("available_at").map_err(db_error)?,
+                    resume_at: raw.try_get("resume_at").map_err(db_error)?,
+                    lease_id: raw
+                        .try_get::<Option<String>, _>("lease_id")
+                        .map_err(db_error)?
+                        .map(|v| Uuid::parse_str(&v))
+                        .transpose()
+                        .map_err(SchedError::store)?,
+                    locked_until: raw.try_get("locked_until").map_err(db_error)?,
+                    retries: raw
+                        .try_get::<i32, _>("retries")
+                        .map_err(db_error)?
+                        .try_into()
+                        .map_err(SchedError::store)?,
+                    last_error: raw.try_get("last_error").map_err(db_error)?,
+                })
+            };
+            match decode() {
                 Ok(row) => {
-                    rows.insert(row.trigger.id, row);
+                    rows.insert(id, row);
                 }
                 Err(_) => {
                     corrupt.insert(id);
@@ -511,15 +593,13 @@ impl MariaDbStore {
                     return Err(SchedError::Invalid("invalid stored trigger"));
                 }
                 let row = rows.get_mut(&lease.id).ok_or(SchedError::LeaseLost)?;
-                let event = row
-                    .update_event(*lease, at, Update::Complete, self.jitter)?
-                    .ok_or(SchedError::LeaseLost)?;
+                let event = row.complete(*lease, at)?;
                 changes.push((rows.remove(&lease.id).unwrap(), event));
                 Ok(())
             })
             .collect();
         write_batch(&mut tx, &changes, None, self.history).await?;
-        tx.commit().await.map_err(SchedError::store)?;
+        tx.commit().await.map_err(db_error)?;
         Ok(results)
     }
 }
@@ -531,12 +611,19 @@ async fn log_event(conn: &mut MySqlConnection, id: &str, event: &Event) -> Resul
         .bind(Json(event))
         .execute(conn)
         .await
-        .map_err(SchedError::store)?;
+        .map_err(db_error)?;
     Ok(())
 }
 
 #[async_trait]
 impl AdminStore for MariaDbStore {
+    async fn retention_time(&self) -> Result<Timestamp> {
+        sqlx::query_scalar("SELECT UTC_TIMESTAMP(6)")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db_error)
+    }
+
     async fn administer(&self, id: Uuid, command: Command) -> Result<()> {
         retry_transient(|| self.administer_once(id, command.clone())).await
     }
@@ -559,7 +646,7 @@ impl AdminStore for MariaDbStore {
             .bind(limit)
             .fetch_all(&self.pool)
             .await
-            .map_err(SchedError::store)?
+            .map_err(db_error)?
         } else {
             sqlx::query_as::<_, (String, String, String, Timestamp)>(
                 "SELECT id, state, control, scheduled_at FROM schedlock_triggers
@@ -569,7 +656,7 @@ impl AdminStore for MariaDbStore {
             .bind(limit)
             .fetch_all(&self.pool)
             .await
-            .map_err(SchedError::store)?
+            .map_err(db_error)?
         };
         entries
             .into_iter()
@@ -588,7 +675,7 @@ impl AdminStore for MariaDbStore {
         let entries = sqlx::query_as::<_, (i64, Json<Event>)>(
             "SELECT seq, detail FROM schedlock_history WHERE trigger_id = ? AND seq > ? ORDER BY seq LIMIT ?")
             .bind(id.to_string()).bind(after).bind(i64::from(limit.min(1000)))
-            .fetch_all(&self.pool).await.map_err(SchedError::store)?;
+            .fetch_all(&self.pool).await.map_err(db_error)?;
         Ok(entries
             .into_iter()
             .map(|(sequence, Json(event))| HistoryEntry { sequence, event })
@@ -597,23 +684,41 @@ impl AdminStore for MariaDbStore {
 
     async fn purge_completed_before(&self, before: Timestamp) -> Result<u64> {
         retry_transient(|| async {
-            let mut conn = self.pool.acquire().await.map_err(SchedError::store)?;
+            let mut conn = self.pool.acquire().await.map_err(db_error)?;
             sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 .execute(&mut *conn)
                 .await
-                .map_err(SchedError::store)?;
-            let mut tx = conn.begin().await.map_err(SchedError::store)?;
-            let rows = sqlx::query(
-                "DELETE FROM schedlock_triggers
+                .map_err(db_error)?;
+            let mut tx = conn.begin().await.map_err(db_error)?;
+            let keys = sqlx::query_scalar::<_, String>(
+                "SELECT id FROM schedlock_triggers
                 WHERE state='Completed' AND registration IS NULL AND completed_at < ?
-                ORDER BY completed_at, id LIMIT 1000",
+                ORDER BY completed_at, id LIMIT 1000 FOR UPDATE SKIP LOCKED",
             )
             .bind(before)
-            .execute(&mut *tx)
+            .fetch_all(&mut *tx)
             .await
-            .map_err(SchedError::store)?
-            .rows_affected();
-            tx.commit().await.map_err(SchedError::store)?;
+            .map_err(db_error)?;
+            if keys.is_empty() {
+                tx.rollback().await.map_err(db_error)?;
+                return Ok(0);
+            }
+            let mut delete = sqlx::QueryBuilder::<sqlx::MySql>::new(
+                "DELETE FROM schedlock_triggers WHERE id IN (",
+            );
+            let mut ids = delete.separated(",");
+            for key in keys {
+                ids.push_bind(key);
+            }
+            let rows = delete
+                .push(")")
+                .build()
+                .persistent(false)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?
+                .rows_affected();
+            tx.commit().await.map_err(db_error)?;
             Ok(rows)
         })
         .await
@@ -621,21 +726,20 @@ impl AdminStore for MariaDbStore {
 
     async fn prune_history(&self, before: Timestamp) -> Result<u64> {
         retry_transient(|| async {
-            let mut conn = self.pool.acquire().await.map_err(SchedError::store)?;
+            let mut conn = self.pool.acquire().await.map_err(db_error)?;
             sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 .execute(&mut *conn)
                 .await
-                .map_err(SchedError::store)?;
-            let mut tx = conn.begin().await.map_err(SchedError::store)?;
-            let rows = sqlx::query(
-                "DELETE FROM schedlock_history WHERE recorded_at < ? ORDER BY recorded_at, seq LIMIT 1000",
-            )
-            .bind(before)
-            .execute(&mut *tx)
-            .await
-            .map_err(SchedError::store)?
-            .rows_affected();
-            tx.commit().await.map_err(SchedError::store)?;
+                .map_err(db_error)?;
+            let mut tx = conn.begin().await.map_err(db_error)?;
+            let keys = sqlx::query_scalar::<_, i64>("SELECT seq FROM schedlock_history WHERE recorded_at < ? ORDER BY recorded_at, seq LIMIT 1000 FOR UPDATE SKIP LOCKED")
+                .bind(before).fetch_all(&mut *tx).await.map_err(db_error)?;
+            if keys.is_empty() { tx.rollback().await.map_err(db_error)?; return Ok(0); }
+            let mut delete = sqlx::QueryBuilder::<sqlx::MySql>::new("DELETE FROM schedlock_history WHERE seq IN (");
+            let mut ids = delete.separated(",");
+            for key in keys { ids.push_bind(key); }
+            let rows = delete.push(")").build().persistent(false).execute(&mut *tx).await.map_err(db_error)?.rows_affected();
+            tx.commit().await.map_err(db_error)?;
             Ok(rows)
         })
         .await
@@ -644,7 +748,7 @@ impl AdminStore for MariaDbStore {
 
 impl MariaDbStore {
     async fn administer_once(&self, id: Uuid, command: Command) -> Result<()> {
-        let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
         let key = id.to_string();
         let raw = sqlx::query(
             "SELECT *, UTC_TIMESTAMP(6) AS _now FROM schedlock_triggers WHERE id = ? FOR UPDATE",
@@ -652,7 +756,7 @@ impl MariaDbStore {
         .bind(&key)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(SchedError::store)?
+        .map_err(db_error)?
         .ok_or(SchedError::Invalid("unknown trigger"))?;
         let at: Timestamp = raw.try_get("_now").map_err(SchedError::store)?;
         // Discard must also work for a quarantined, undecodable payload.
@@ -671,7 +775,7 @@ impl MariaDbStore {
             .bind(&key)
             .execute(&mut *tx)
             .await
-            .map_err(SchedError::store)?;
+            .map_err(db_error)?;
             Event::new(
                 at,
                 raw.try_get("scheduled_at").map_err(SchedError::store)?,
@@ -710,13 +814,13 @@ impl MariaDbStore {
             .bind(&key)
             .execute(&mut *tx)
             .await
-            .map_err(SchedError::store)?;
+            .map_err(db_error)?;
             event
         };
         if self.history {
             log_event(&mut tx, &key, &event).await?;
         }
-        tx.commit().await.map_err(SchedError::store)
+        tx.commit().await.map_err(db_error)
     }
 }
 
@@ -749,7 +853,7 @@ fn push_case_opt<'a, T>(
 // Only called for rows already held FOR UPDATE in this transaction.
 async fn write_batch(
     conn: &mut MySqlConnection,
-    changes: &[(Record, Event)],
+    changes: &[(LeaseState, Event)],
     owner: Option<&str>,
     history: bool,
 ) -> Result<()> {
@@ -773,15 +877,12 @@ async fn write_batch(
             .bind(&r.last_error)
             .bind(r.lease_id.and(owner))
             .bind((r.state == State::Completed).then_some(event.at))
-            .bind(r.trigger.id.to_string())
+            .bind(r.id.to_string())
             .execute(&mut *conn)
             .await
-            .map_err(SchedError::store)?;
+            .map_err(db_error)?;
         } else {
-            let ids: Vec<String> = batch
-                .iter()
-                .map(|(r, _)| r.trigger.id.to_string())
-                .collect();
+            let ids: Vec<String> = batch.iter().map(|(r, _)| r.id.to_string()).collect();
             let lease_ids: Vec<Option<String>> = batch
                 .iter()
                 .map(|(r, _)| r.lease_id.map(|id| id.to_string()))
@@ -882,14 +983,14 @@ async fn write_batch(
                 .persistent(false)
                 .execute(&mut *conn)
                 .await
-                .map_err(SchedError::store)?;
+                .map_err(db_error)?;
         }
         if history {
             let mut log = sqlx::QueryBuilder::<sqlx::MySql>::new(
                 "INSERT INTO schedlock_history (trigger_id, recorded_at, detail) ",
             );
             log.push_values(batch, |mut b, (r, event)| {
-                b.push_bind(r.trigger.id.to_string())
+                b.push_bind(r.id.to_string())
                     .push_bind(event.at)
                     .push_bind(Json(event));
             });
@@ -897,7 +998,7 @@ async fn write_batch(
                 .persistent(false)
                 .execute(&mut *conn)
                 .await
-                .map_err(SchedError::store)?;
+                .map_err(db_error)?;
         }
     }
     Ok(())
@@ -907,13 +1008,13 @@ async fn write_batch(
 impl ClusterStore for MariaDbStore {
     async fn declare_queue(&self, route: &Route, max_active: u32) -> Result<()> {
         sqlx::query("INSERT INTO schedlock_queues(name,max_active) VALUES (?,?) ON DUPLICATE KEY UPDATE name=name")
-            .bind(route.queue()).bind(i64::from(max_active)).execute(&self.pool).await.map_err(SchedError::store)?;
+            .bind(route.queue()).bind(i64::from(max_active)).execute(&self.pool).await.map_err(db_error)?;
         let actual: i64 =
             sqlx::query_scalar("SELECT max_active FROM schedlock_queues WHERE name=?")
                 .bind(route.queue())
                 .fetch_one(&self.pool)
                 .await
-                .map_err(SchedError::store)?;
+                .map_err(db_error)?;
         if actual != i64::from(max_active) {
             return Err(SchedError::Invalid("queue policy mismatch"));
         }
@@ -937,12 +1038,12 @@ impl ClusterStore for MariaDbStore {
         .bind(key.as_str())
         .fetch_optional(&self.pool)
         .await
-        .map_err(SchedError::store)?
+        .map_err(db_error)?
         {
             return Uuid::parse_str(&id).map_err(SchedError::store);
         }
         retry_transient(|| async {
-            let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
+            let mut tx = self.pool.begin().await.map_err(db_error)?;
             sqlx::query("INSERT INTO schedlock_triggers
                  (id,definition,state,scheduled_at,available_at,queue_name,partition_id,min_revision,registration,priority)
                  VALUES (?,?,'Pending',?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE id=id")
@@ -955,9 +1056,9 @@ impl ClusterStore for MariaDbStore {
                     .bind(key.as_str())
                     .fetch_optional(&mut *tx)
                     .await
-                    .map_err(SchedError::store)?
+                    .map_err(db_error)?
                     .ok_or(SchedError::Duplicate)?;
-            tx.commit().await.map_err(SchedError::store)?;
+            tx.commit().await.map_err(db_error)?;
             Uuid::parse_str(&id).map_err(SchedError::store)
         })
         .await
@@ -969,9 +1070,9 @@ impl ClusterStore for MariaDbStore {
             .map(Record::pending)
             .collect::<Result<Vec<_>>>()?;
         retry_transient(|| async {
-            let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
+            let mut tx = self.pool.begin().await.map_err(db_error)?;
             insert_rows(&mut tx, route, &rows).await?;
-            tx.commit().await.map_err(SchedError::store)
+            tx.commit().await.map_err(db_error)
         })
         .await
     }
@@ -984,7 +1085,7 @@ impl ClusterStore for MariaDbStore {
         .bind(id.to_string())
         .fetch_optional(&self.pool)
         .await
-        .map_err(SchedError::store)
+        .map_err(db_error)
     }
 }
 
@@ -994,7 +1095,7 @@ fn insert_error(e: sqlx::Error) -> SchedError {
     {
         SchedError::Duplicate
     } else {
-        SchedError::store(e)
+        db_error(e)
     }
 }
 
@@ -1026,9 +1127,13 @@ async fn insert_rows(conn: &mut MySqlConnection, route: &Route, rows: &[Record])
 
 #[async_trait]
 impl OutboxStore for MariaDbStore {
+    async fn validate_destination(&self, destination: &Route) -> Result<()> {
+        self.queue_cap(destination.queue()).await.map(|_| ())
+    }
+
     async fn dispatch(&self, lease: Lease, destination: &Route) -> Result<Uuid> {
         retry_transient(|| async {
-            let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
+            let mut tx = self.pool.begin().await.map_err(db_error)?;
             let key = lease.id.to_string();
             let raw = sqlx::query(
                 "SELECT *, UTC_TIMESTAMP(6) AS _now FROM schedlock_triggers WHERE id=? FOR UPDATE",
@@ -1036,9 +1141,12 @@ impl OutboxStore for MariaDbStore {
             .bind(&key)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(SchedError::store)?
+            .map_err(db_error)?
             .ok_or(SchedError::LeaseLost)?;
-            let at: Timestamp = raw.try_get("_now").map_err(SchedError::store)?;
+            let at: Timestamp = sqlx::query_scalar("SELECT UTC_TIMESTAMP(6)")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_error)?;
             let mut source = Record::try_from(Row::from_row(&raw).map_err(SchedError::store)?)?;
             let delivery = Record::pending(source.delivery())?;
             let id = delivery.trigger.id;
@@ -1050,7 +1158,7 @@ impl OutboxStore for MariaDbStore {
             if self.history {
                 log_event(&mut tx, &key, &event).await?;
             }
-            tx.commit().await.map_err(SchedError::store)?;
+            tx.commit().await.map_err(db_error)?;
             Ok(id)
         })
         .await
@@ -1075,14 +1183,14 @@ impl PartitionStore for MariaDbStore {
         let ttl_us = i64::try_from(ttl.as_micros())
             .map_err(|_| SchedError::Invalid("duration too large"))?;
         retry_transient(|| async {
-            let mut tx = self.pool.begin().await.map_err(SchedError::store)?;
+            let mut tx = self.pool.begin().await.map_err(db_error)?;
             let at: Timestamp = sqlx::query_scalar(
                 "SELECT UTC_TIMESTAMP(6) FROM schedlock_queues WHERE name=? FOR UPDATE",
             )
             .bind(queue)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(SchedError::store)?
+            .map_err(db_error)?
             .ok_or(SchedError::Invalid("unknown queue"))?;
             validate_claim(at, ttl)?;
             let expiry = at + chrono::TimeDelta::microseconds(ttl_us);
@@ -1093,7 +1201,7 @@ impl PartitionStore for MariaDbStore {
             .bind(queue)
             .fetch_all(&mut *tx)
             .await
-            .map_err(SchedError::store)?;
+            .map_err(db_error)?;
             let mut existing = Vec::with_capacity(rows.len());
             for (part, holder, token_str, until) in rows {
                 let part = u16::try_from(part)
@@ -1117,7 +1225,7 @@ impl PartitionStore for MariaDbStore {
                     .persistent(false)
                     .execute(&mut *tx)
                     .await
-                    .map_err(SchedError::store)?;
+                    .map_err(db_error)?;
             }
             let mut leases = Vec::with_capacity(held.len());
             if !held.is_empty() {
@@ -1138,7 +1246,7 @@ impl PartitionStore for MariaDbStore {
                     .persistent(false)
                     .execute(&mut *tx)
                     .await
-                    .map_err(SchedError::store)?;
+                    .map_err(db_error)?;
                 for (part, token) in held {
                     leases.push(PartitionLease {
                         queue: queue.to_owned(),
@@ -1147,7 +1255,7 @@ impl PartitionStore for MariaDbStore {
                     });
                 }
             }
-            tx.commit().await.map_err(SchedError::store)?;
+            tx.commit().await.map_err(db_error)?;
             Ok(leases)
         })
         .await
@@ -1160,7 +1268,7 @@ impl PartitionStore for MariaDbStore {
                 .bind(owner)
                 .execute(&self.pool)
                 .await
-                .map_err(SchedError::store)?;
+                .map_err(db_error)?;
             Ok(())
         })
         .await
@@ -1174,6 +1282,6 @@ impl PartitionStore for MariaDbStore {
         .bind(queue)
         .fetch_all(&self.pool)
         .await
-        .map_err(SchedError::store)
+        .map_err(db_error)
     }
 }
