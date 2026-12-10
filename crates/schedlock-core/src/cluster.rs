@@ -5,6 +5,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU8, Ordering},
 };
+use std::time::Duration;
 
 fn check_name(value: &str) -> Result<()> {
     if (1..=96).contains(&value.len())
@@ -130,9 +131,82 @@ impl Worker {
     }
 }
 
+/// Snapshot of all revisions for one queue partition, measured on the store clock.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct QueueStats {
+    pub due: u64,
+    pub dead_letters: u64,
+    pub expired_leases: u64,
+    pub oldest_due_age: Duration,
+    route: Route,
+}
+
+impl QueueStats {
+    #[doc(hidden)]
+    pub fn new(
+        route: &Route,
+        due: u64,
+        dead_letters: u64,
+        expired_leases: u64,
+        oldest_due_age: Duration,
+    ) -> Self {
+        Self {
+            route: route.clone(),
+            due,
+            dead_letters,
+            expired_leases,
+            oldest_due_age,
+        }
+    }
+
+    /// Expose a snapshot. Collect each partition once per scrape.
+    pub fn prometheus(&self) -> String {
+        let labels = format!(
+            "queue=\"{}\",partition=\"{}\"",
+            self.route.queue(),
+            self.route.partition()
+        );
+        format!(
+            "schedlock_due_jobs{{{labels}}} {}\nschedlock_dead_letters{{{labels}}} {}\nschedlock_expired_leases{{{labels}}} {}\nschedlock_oldest_due_seconds{{{labels}}} {}\n",
+            self.due,
+            self.dead_letters,
+            self.expired_leases,
+            self.oldest_due_age.as_secs_f64()
+        )
+    }
+}
+
 /// Additional operations for queue-aware stores.
 #[async_trait]
 pub trait ClusterStore: AdminStore {
+    /// Sample queue depth, due age and expired leases outside the claim path.
+    /// # Errors
+    /// Propagates query errors. Custom stores may omit this capability.
+    async fn queue_stats(&self, _route: &Route) -> Result<QueueStats> {
+        Err(SchedError::Invalid("queue statistics unsupported"))
+    }
+
+    /// Look up a shared schedule without registering it.
+    /// # Errors
+    /// Propagates query errors. Custom stores may omit this capability.
+    async fn get_by_key(&self, _key: &ScheduleKey) -> Result<Option<Uuid>> {
+        Err(SchedError::Invalid("key lookup unsupported"))
+    }
+
+    /// List one queue partition across revisions, optionally filtered by handler.
+    /// # Errors
+    /// Propagates query errors. Custom stores may omit this capability.
+    async fn list_queue(
+        &self,
+        _route: &Route,
+        _handler: Option<&str>,
+        _after: Option<Uuid>,
+        _limit: u32,
+    ) -> Result<Vec<Summary>> {
+        Err(SchedError::Invalid("queue listing unsupported"))
+    }
+
     /// Declare an immutable queue policy. Zero permits unlimited active leases.
     /// All partitions and revisions of this queue share the same limit.
     /// # Errors
@@ -232,6 +306,7 @@ impl Record {
             serde_json::json!({"trigger_id":self.trigger.id,"payload":self.trigger.payload}),
         );
         message.retry = self.trigger.retry.clone();
+        message.trace_context = self.trigger.trace_context.clone();
         message.priority = self.trigger.priority;
         message
     }

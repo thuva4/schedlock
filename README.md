@@ -162,6 +162,16 @@ from half the ceiling to the full ceiling. Use `.with_retry_jitter(Jitter::None)
 for deterministic retries. The default permits zero retries. Exhaustion moves
 the trigger to `DeadLetter` and stops further occurrences.
 
+### Protect a deployment
+
+Enable `scheduler.with_strict_handlers()` to stop on an unknown handler.
+The job stays leased until expiry, when a compatible replica can reclaim it.
+To limit a dependency on each replica, call
+`scheduler.limit_handler("parse", 4, Duration::from_millis(20), Some((5, Duration::from_secs(10))))?`.
+This allows four concurrent calls, spaces starts by 20 ms and pauses new calls
+for 10 seconds after five consecutive transient failures. Waiting counts
+against the execution deadline. Use a separate queue for independent capacity.
+
 ## Delivery and recovery
 
 A row lock protects each claim. The transaction ends before the handler starts.
@@ -173,13 +183,14 @@ expired lease. Keep handlers asynchronous so the runtime can renew leases.
 A transient renewal error triggers retries within the existing lease. A
 confirmed loss or local expiry cancels `ctx.lease_lost` and `ctx.cancellation`.
 The runtime gives the handler a configurable cancellation grace period
-(10 ms by default, set via `with_cancellation_grace`) to observe cancellation,
+(100 ms by default, set via `with_cancellation_grace`) to observe cancellation,
 ignores its result and aborts any remaining task. Execution timeouts also cancel
 `ctx.cancellation` and wait for that grace window before aborting. On shutdown,
 `ctx.shutdown` and `ctx.cancellation` signal the handler to drain without
 cancelling `ctx.lease_lost`. A handler that returns success during shutdown
 still needs a valid lease, and final-write retries continue renewing the lease
-until completion or expiry. The tokens also signal the end of an attempt. Pass a
+while the write is pending. The default limit is eight attempts or 30 seconds,
+whichever comes first. The tokens also signal the end of an attempt. Pass a
 clone to child tasks. Blocking calls and external effects can outlive
 cancellation.
 
@@ -211,6 +222,19 @@ Run the [administration example](crates/schedlock/examples/operations.rs).
 ```sh
 cargo run -p schedlock --example operations
 ```
+
+## Production controls
+
+- Set `with_persistence_limits(write, drain)` to bound each final result and
+  the entire shutdown. Both default to 30 seconds. Fatal persistence errors
+  stop admission and initiate drain. Reconcile uncertain effects by occurrence ID.
+- Use `store.get_by_key(&key)` and `store.list_queue(&route, handler, after, limit)`
+  for administration. Use `store.queue_stats(&route).await?.prometheus()` for
+  backlog, oldest due age, expired leases and dead letters.
+- With the `opentelemetry` feature, call `trigger.with_current_trace()` inside
+  the producer span to propagate trace context through storage and dispatch.
+- Apply migrations through 0007 before starting these workers. See the
+  [operations guide](docs/OPERATIONS.md) for deployment and rollback.
 
 ## API compatibility
 

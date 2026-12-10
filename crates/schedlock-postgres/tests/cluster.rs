@@ -88,6 +88,40 @@ async fn cluster() {
         replay.job.scheduled_at + Duration::from_secs(3600)
     );
     store.administer(replay_id, Command::Cancel).await.unwrap();
+    // A statement sent before expiry can wait past it on another transaction.
+    // All writes must check database time after acquiring the lock.
+    for renew in [false, true] {
+        let job = Trigger::once("lock-wait", due);
+        let id = job.id;
+        store.insert(job).await.unwrap();
+        let claim = store
+            .claim_due_triggers(1, Duration::from_millis(400))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(claim.job.id, id);
+        let mut lock = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM schedlock_triggers WHERE id=$1 FOR UPDATE")
+            .bind(id.to_string())
+            .fetch_one(&mut *lock)
+            .await
+            .unwrap();
+        let pending = store.clone();
+        let write = tokio::spawn(async move {
+            if renew {
+                pending
+                    .extend_lease(claim.lease, Duration::from_secs(30))
+                    .await
+            } else {
+                pending.complete_trigger(claim.lease).await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        lock.commit().await.unwrap();
+        assert!(matches!(write.await.unwrap(), Err(SchedError::LeaseLost)));
+        store.administer(id, Command::Cancel).await.unwrap();
+    }
     conformance::handler_errors(store.clone()).await;
     conformance::outbox(store.clone()).await;
     conformance::routing(store.clone()).await;

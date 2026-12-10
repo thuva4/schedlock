@@ -295,6 +295,22 @@ pub trait JobStore: Send + Sync + 'static {
         }
         self.claim_due_triggers(limit, ttl).await
     }
+    /// Return claimed work with any persisted producer context.
+    /// # Errors
+    /// Propagates claim errors.
+    async fn claim_with_context(
+        &self,
+        worker: &Worker,
+        limit: u32,
+        ttl: Duration,
+    ) -> Result<Vec<(Claim, Option<TraceCarrier>)>> {
+        Ok(self
+            .claim_for(worker, limit, ttl)
+            .await?
+            .into_iter()
+            .map(|c| (c, None))
+            .collect())
+    }
     /// # Errors
     /// Returns LeaseLost on stale writes, or a storage or timing error.
     async fn update(&self, lease: Lease, update: Update) -> Result<()>;
@@ -418,6 +434,20 @@ impl JobStore for MemoryStore {
     }
 
     async fn claim_for(&self, worker: &Worker, limit: u32, ttl: Duration) -> Result<Vec<Claim>> {
+        Ok(self
+            .claim_with_context(worker, limit, ttl)
+            .await?
+            .into_iter()
+            .map(|(claim, _)| claim)
+            .collect())
+    }
+
+    async fn claim_with_context(
+        &self,
+        worker: &Worker,
+        limit: u32,
+        ttl: Duration,
+    ) -> Result<Vec<(Claim, Option<TraceCarrier>)>> {
         let mut data = self.data.lock().await;
         let now = truncate((self.clock)());
         validate_claim(now, ttl)?;
@@ -471,7 +501,7 @@ impl JobStore for MemoryStore {
             let row = &mut data.rows.get_mut(&id).unwrap().0;
             let event = match row.claim_event(now, ttl) {
                 Ok((claim, event)) => {
-                    claims.extend(claim);
+                    claims.extend(claim.map(|c| (c, row.trigger.trace_context())));
                     event
                 }
                 Err(_) => {
@@ -605,6 +635,68 @@ impl AdminStore for MemoryStore {
 
 #[async_trait]
 impl ClusterStore for MemoryStore {
+    async fn get_by_key(&self, key: &ScheduleKey) -> Result<Option<Uuid>> {
+        Ok(self
+            .data
+            .lock()
+            .await
+            .registrations
+            .get(key.as_str())
+            .copied())
+    }
+
+    async fn queue_stats(&self, route: &Route) -> Result<QueueStats> {
+        let data = self.data.lock().await;
+        let now = truncate((self.clock)());
+        let mut stats = QueueStats::new(route, 0, 0, 0, Duration::ZERO);
+        for (id, (row, control)) in &data.rows {
+            let r = &data.routes[id];
+            if r.queue() != route.queue() || r.partition() != route.partition() {
+                continue;
+            }
+            stats.dead_letters += u64::from(row.state == State::DeadLetter);
+            stats.expired_leases += u64::from(row.locked_until.is_some_and(|until| until <= now));
+            if *control == Control::Active
+                && let Some(due) = row.due_at().filter(|due| *due <= now)
+            {
+                stats.due += 1;
+                stats.oldest_due_age = stats
+                    .oldest_due_age
+                    .max((now - due).to_std().unwrap_or_default());
+            }
+        }
+        Ok(stats)
+    }
+
+    async fn list_queue(
+        &self,
+        route: &Route,
+        handler: Option<&str>,
+        after: Option<Uuid>,
+        limit: u32,
+    ) -> Result<Vec<Summary>> {
+        let data = self.data.lock().await;
+        let mut entries = Vec::new();
+        for (&id, (row, control)) in &data.rows {
+            let r = &data.routes[&id];
+            if r.queue() == route.queue()
+                && r.partition() == route.partition()
+                && handler.is_none_or(|h| h == row.trigger.handler)
+                && after.is_none_or(|cursor| id > cursor)
+            {
+                entries.push(Summary {
+                    id,
+                    control: *control,
+                    state: row.state,
+                    scheduled_at: row.scheduled_at,
+                });
+            }
+        }
+        entries.sort_unstable_by_key(|e| e.id);
+        entries.truncate(limit.min(1000) as usize);
+        Ok(entries)
+    }
+
     async fn declare_queue(&self, route: &Route, max_active: u32) -> Result<()> {
         let mut data = self.data.lock().await;
         if *data

@@ -28,10 +28,16 @@ Keep the same UUID and scheduled instant across retries and recovery.
    leases, and state filtering, and optimizes retention scans. Migration 0006
    adds the `priority` column (`SMALLINT DEFAULT 2`), updates `schedlock_due` to
    order by `(queue_name, partition_id, priority, due_at, id)`, and creates
-   `schedlock_partitions` for dynamic partition leasing.
+   `schedlock_partitions` for dynamic partition leasing. Migration 0007 replaces
+   `schedlock_ready` with `schedlock_revision`. Apply it before upgrading the
+   workers. MariaDB revision 1 claims reference the new index by name. Retain
+   the new index on rollback. Check custom queries for legacy index hints.
+   The index isolates revision 1 from newer work. Revision 2 and later still
+   filter older compatible revisions in priority order. For large incompatible
+   backlogs use different queues or partitions during rollout.
 
-   **Zero-downtime migrations on large databases.** On PostgreSQL, avoid long
-   `ACCESS EXCLUSIVE` index locks by running `CREATE INDEX CONCURRENTLY` (e.g.
+   **Large databases.** Rehearse DDL with a copy of production data. Standard
+   PostgreSQL index builds block writes. With an external migrator, run `CREATE INDEX CONCURRENTLY` (e.g.
    building `schedlock_due_v2` concurrently and swapping/dropping the old index),
    and backfill large columns in bounded primary-key batches before adding
    constraints `NOT VALID` + `VALIDATE CONSTRAINT`. On MariaDB 10.6+, add
@@ -76,7 +82,14 @@ Never assume that restoring scheduler state rolls back external effects.
    `scheduler.with_dynamic_partitions(store, partition_count, max_partitions)?`
    so replicas automatically acquire, renew, and rebalance partition leases
    through `schedlock_partitions`, and release them cleanly on shutdown.
-   Limited queues serialize admission across all partitions. A cap bounds live
+   Built-in stores check the assignment token under a database lock before
+   accepting a dynamic claim. A stale worker refreshes its assignment. Use
+   unique worker names and the same underlying store for claims and ownership.
+   Idle sweeps poll each assigned partition separately. Limit each replica's
+   share and measure poll traffic when increasing partition counts.
+   Limited queues serialize admission across all partitions. MariaDB locks on
+   the queue can delay inserts into that queue during foreign key validation.
+   Reserve caps for dependencies that require them. A cap bounds live
    leases. A stale process can still perform external work after losing its
    lease, so deduplicate each effect.
    To minimize idle polling latency without increasing database QPS, attach a
@@ -92,6 +105,8 @@ Never assume that restoring scheduler state rolls back external effects.
    the application probes. Liveness covers polling, backoff and drain. Readiness
    requires a successful poll, clears on a store failure or drain, and recovers
    on subsequent successful store operations even while worker slots are full.
+   Set `with_readiness_threshold(nonzero_count)` to tolerate isolated errors
+   or set the Kubernetes probe failure threshold. Draining always clears readiness.
    Track saturation with the active gauge.
 7. Start a rolling update with compatible readers first. Revision 2 workers
    must also handle revision 1. Start submitting revision 2 jobs only when a
@@ -99,8 +114,9 @@ Never assume that restoring scheduler state rolls back external effects.
    drain it before removing the last compatible worker. For incompatible
    handlers, use separate queues.
 8. On Unix, use `run_until_sigterm()` or wire the service's own shutdown signal
-   to the cancellation token. Set the termination grace period above the longest
-   execution timeout plus the claim and final-write budgets. Allow for an extra
+   to the cancellation token. The Unix helper handles SIGTERM and SIGINT.
+   Set the termination grace period above the drain timeout. The drain clock
+   starts on cancellation, including time spent waiting for an active claim. Allow for an extra
    pod during rolling updates when sizing the shared connection budget.
 
 For short jobs, enable `with_completion_batching()`. A scheduler groups up
@@ -147,7 +163,13 @@ Size the pool for peak claims, renewals and completions across all replicas.
 Leave room for administrative and database maintenance connections. `connect()`
 applies a 5-second acquire timeout and server-side statement, lock, and
 idle-transaction timeouts (`30s`, `5s`, `15s`); configure equivalent session
-timeouts when supplying a custom pool via `new(pool)`. Keep the
+timeouts when supplying a custom pool via `new(pool)`. Both SQL stores expose
+`pool_options()` so callers can set `max_connections`, `idle_timeout` and
+`max_lifetime` while retaining the session settings. Use verified TLS, a
+writer-only endpoint and platform TCP keepalives. Budget one pooled connection
+per PostgreSQL listener. Use session pooling or a direct connection for LISTEN.
+Notifications are optional hints to all listeners on that queue. Scheduled
+future inserts rely on polling. Keep the
 heartbeat interval plus a slow store call well below the lease duration.
 A timeout applies separately to each attempt. Database calls made directly
 by the host need application deadlines.
@@ -155,13 +177,20 @@ by the host need application deadlines.
 On polling errors the scheduler doubles the upper delay bound up to the cap
 and chooses a delay from the upper half of that range. Successful polls reset
 the bound. Final writes retry with the same lease token and continue renewing
-the lease until completion or the local lease deadline. A completion with an
+the lease even while awaiting batch replies. A final result has at most eight
+attempts and 30 seconds by default. The entire shutdown has a separate 30-second
+limit. Configure both with `with_persistence_limits(write, drain)`. A permanent
+rejection, exhausted write budget or writer panic stops admission. At the drain
+deadline, the scheduler aborts local tasks and returns an error. Unconfirmed
+work can be reclaimed when leases expire. Use the logged operation, code and
+attempt to investigate failures. For example, check queue declarations after
+a PostgreSQL 23503 or MariaDB 1452 error. A completion with an
 unknown outcome can return `LeaseLost` after a successful commit. Check history
 before taking action.
 
 To shut down, cancel the replica's token and await `run`. The scheduler drains
 work already acquired, including a batch in progress. Allow time for handler
-timeouts, cancellation grace (`with_cancellation_grace`, 10 ms default) and final
+timeouts, cancellation grace (`with_cancellation_grace`, 100 ms default) and final
 writes. Routine `LeaseLost` outcomes are logged and metered via
 `schedlock_lease_losses_total`; `run` returns the first non-lease-loss worker or
 persistence error after draining. Monitor metrics during execution. A store outage
@@ -225,12 +254,23 @@ call `.with_history(false)` on `PostgresStore`, `MariaDbStore`, or `MemoryStore`
 to skip writing `schedlock_history` rows on claim, completion, retry, and
 administration while preserving completed-row retention timestamps. When
 retaining history at high volume, consider time-partitioning `schedlock_history`
-by `recorded_at` and dropping expired partitions instead of deleting in batches.
+by `recorded_at` only after redesigning the key. PostgreSQL requires the
+partition column in the primary key. The current `seq` key prevents direct
+conversion. Preserve sequence cursor semantics and test restore and rollback
+before moving data. The shipped schema uses bounded deletes.
 Run `prune_history(cutoff)` with an approved UTC retention cutoff. Each call
 deletes up to 1,000 older events. Repeat until the returned count is zero.
 Alternatively, spawn `run_retention(store, RetentionConfig::default(), stop)`
 in a service task to execute bounded `purge_completed_before` and
 `prune_history` sweeps periodically on a jittered interval.
+The default runner sleeps 15–30 seconds between sweeps. It uses store time,
+retains unregistered completions for seven days and history for 30 days, and
+deletes up to 100 batches of 1,000 rows per table. Both SQL stores skip locked
+rows. A short batch can leave locked rows for the next sweep. At 1,000 one-shot
+jobs/s with two events each, keep the full cycle below 50 seconds to avoid
+history growth after the retention window. Measure sweep duration, disk use
+and replication lag. Disable history only when the audit policy permits it.
+
 History is operational data. Keep any required immutable audit trail separately.
 
 ## Observe and respond
@@ -240,7 +280,14 @@ with `Content-Type: text/plain; version=0.0.4` from an authenticated monitoring
 route. When running multiple schedulers in one pod, register each `Metrics`
 handle in a `MetricsRegistry` and serve `registry.prometheus()`, which emits one
 `# TYPE` header per family with `queue` and `partition` labels. Counters reset
-on restart. `schedlock_execution_seconds` measures attempt time including final
+on restart. The registry aggregates workers on the same route and ignores
+duplicate handle registrations. Dynamic schedulers use `partition="dynamic"`
+and report `schedlock_owned_partitions`. Collect `queue_stats(&route)` on a
+separate schedule for every partition, including unowned partitions. It counts
+all revisions and can scan historical rows. Cache the result for scrapes and
+append `stats.prometheus()` once per partition. Alert on rising
+`schedlock_oldest_due_seconds`, `schedlock_due_jobs`, `schedlock_expired_leases`
+and `schedlock_dead_letters`. `schedlock_execution_seconds` measures attempt time including final
 writes; `schedlock_start_lag_seconds` measures `scheduled_at`-to-start delay.
 Failures are broken down into `schedlock_transient_failures_total`,
 `schedlock_permanent_failures_total`, `schedlock_timeouts_total`,
@@ -272,7 +319,11 @@ GROUP BY state;
 
 Enable the facade's `opentelemetry` feature and install an OpenTelemetry 0.31
 global tracer provider in the application before starting a scheduler.
-Configure the exporter there. The scheduler emits `schedlock.execute` spans
+Configure the exporter there. Call `Trigger::with_current_trace()` while the
+producer span is active to persist W3C traceparent and tracestate. The built-in
+stores preserve them across claims and outbox forwarding. Baggage is excluded.
+Use this only for trusted producers. Custom stores can implement
+`claim_with_context` to return persisted context with each claim. The scheduler emits `schedlock.execute` spans
 with `schedlock.job.id`, `schedlock.handler`, `schedlock.queue`,
 `schedlock.partition`, `schedlock.retries`, `schedlock.scheduled_at`,
 `schedlock.start_lag_ms`, `schedlock.timeout`, `schedlock.outcome`, and result

@@ -802,6 +802,7 @@ pub async fn retention(store: Arc<dyn ClusterStore>) {
     let trigger = || Trigger::once("expire", old);
     let key = ScheduleKey::new("ci", "retain", "singleton").unwrap();
     let fixed = store.register_once(&key, &route, trigger()).await.unwrap();
+    assert_eq!(store.get_by_key(&key).await.unwrap(), Some(fixed));
     let registered = store
         .claim_for(&worker, 1, ttl)
         .await
@@ -878,6 +879,31 @@ pub async fn partitions_and_priority(store: Arc<dyn PartitionStore>) {
         .insert_batch(&route, vec![low, normal, high, critical])
         .await
         .unwrap();
+    let stats = store.queue_stats(&route).await.unwrap();
+    assert_eq!(stats.due, 4);
+    assert_eq!(stats.dead_letters, 0);
+    assert!(stats.oldest_due_age >= Duration::from_secs(5));
+    assert!(stats.prometheus().contains("schedlock_expired_leases"));
+    let page = store
+        .list_queue(&route, Some("prio"), None, 2)
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 2);
+    assert_eq!(
+        store
+            .list_queue(&route, None, Some(page[1].id), 100)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        store
+            .list_queue(&route, Some("wrong"), None, 2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let worker = Worker::new("prio-worker", route.clone()).unwrap();
     let ttl = Duration::from_secs(30);
     for expected_id in expected {
