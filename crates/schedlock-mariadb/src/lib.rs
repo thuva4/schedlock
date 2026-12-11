@@ -80,6 +80,13 @@ impl MariaDbStore {
                     )
                     .execute(&mut *conn)
                     .await?;
+                    let read_only: i64 =
+                        sqlx::query_scalar("SELECT CAST(@@global.read_only AS SIGNED)")
+                            .fetch_one(&mut *conn)
+                            .await?;
+                    if read_only != 0 {
+                        return Err(sqlx::Error::Protocol("read-only scheduler endpoint".into()));
+                    }
                     sqlx::query("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
                         .execute(conn)
                         .await?;
@@ -94,11 +101,30 @@ impl MariaDbStore {
     /// # Errors
     /// Returns a store error if the URL is invalid or the connection cannot be established.
     pub async fn connect(url: &str) -> Result<Self> {
-        let options = MySqlConnectOptions::from_str(url).map_err(SchedError::store)?;
-        let pool = Self::pool_options()
-            .connect_with(options)
-            .await
-            .map_err(db_error)?;
+        let options = MySqlConnectOptions::from_str(url).map_err(db_error)?;
+        Self::open(options, Self::pool_options()).await
+    }
+
+    /// Connect with certificate and hostname verification even when the URL
+    /// requests a weaker TLS mode. Refuse read-only servers on new connections.
+    /// # Errors
+    /// Rejects invalid URLs, connection errors and failed verification.
+    pub async fn connect_verified(
+        url: &str,
+        max_connections: std::num::NonZeroU32,
+    ) -> Result<Self> {
+        let options = MySqlConnectOptions::from_str(url)
+            .map_err(db_error)?
+            .ssl_mode(sqlx::mysql::MySqlSslMode::VerifyIdentity);
+        Self::open(
+            options,
+            Self::pool_options().max_connections(max_connections.get()),
+        )
+        .await
+    }
+
+    async fn open(options: MySqlConnectOptions, pool_options: MySqlPoolOptions) -> Result<Self> {
+        let pool = pool_options.connect_with(options).await.map_err(db_error)?;
         let mut store = Self::new(pool);
         store.session_read_committed = true;
         Ok(store)
@@ -134,6 +160,10 @@ impl MariaDbStore {
 fn db_error(err: sqlx::Error) -> SchedError {
     let Some(db) = err.as_database_error() else {
         return match err {
+            sqlx::Error::PoolTimedOut => SchedError::database("pool_timeout".into(), true, err),
+            sqlx::Error::Io(_) => SchedError::database("connection_io".into(), true, err),
+            sqlx::Error::PoolClosed => SchedError::database("pool_closed".into(), false, err),
+            sqlx::Error::Tls(_) => SchedError::database("tls".into(), false, err),
             sqlx::Error::Configuration(_)
             | sqlx::Error::ColumnNotFound(_)
             | sqlx::Error::ColumnDecode { .. }

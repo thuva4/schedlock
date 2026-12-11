@@ -435,7 +435,7 @@ pub async fn run_retention(
             break;
         }
         if let Err(err) = run_retention_sweep(store.as_ref(), &config).await {
-            tracing::warn!(%err, "retention sweep failed");
+            tracing::warn!(code = err.diagnostic_code(), "retention sweep failed");
         }
     }
     Ok(())

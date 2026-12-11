@@ -174,6 +174,17 @@ pub enum Schedule {
 /// # Errors
 /// Returns an error for malformed expressions or an invalid date.
 pub fn next_cron_tick(expression: &str, after: Timestamp) -> Result<Option<Timestamp>> {
+    let (zone, expression) = match expression.trim_start().strip_prefix("CRON_TZ=") {
+        Some(rest) => {
+            let (zone, expr) = rest
+                .split_once(char::is_whitespace)
+                .ok_or(SchedError::Invalid(
+                    "expected time zone and cron expression",
+                ))?;
+            (Some(zone), expr.trim_start())
+        }
+        None => (None, expression),
+    };
     let parser = match expression.split_whitespace().count() {
         5 => CronParser::builder()
             .seconds(Seconds::Disallowed)
@@ -185,6 +196,19 @@ pub fn next_cron_tick(expression: &str, after: Timestamp) -> Result<Option<Times
         _ => return Err(SchedError::Invalid("expected five or seven cron fields")),
     };
     let cron = parser.build().parse(expression)?;
+    if let Some(name) = zone {
+        let local = jiff::Timestamp::from_microsecond(after.timestamp_micros())
+            .and_then(|t| t.in_tz(name))
+            .map_err(|_| SchedError::Invalid("invalid IANA time zone or timestamp"))?;
+        return match cron.find_next_occurrence(&local, false) {
+            Ok(tick) => DateTime::from_timestamp_micros(tick.timestamp().as_microsecond())
+                .filter(|t| *t > after)
+                .map(Some)
+                .ok_or(SchedError::Invalid("invalid zoned cron successor")),
+            Err(CronError::TimeSearchLimitExceeded) => Ok(None),
+            Err(e) => Err(e.into()),
+        };
+    }
     match cron.find_next_occurrence(&after, false) {
         Ok(t) => Ok(Some(t)),
         Err(CronError::TimeSearchLimitExceeded) => Ok(None),
@@ -321,6 +345,23 @@ impl Trigger {
 
     pub fn interval(handler: impl Into<String>, first: Timestamp, every: Duration) -> Self {
         Self::new(handler, Schedule::Interval { first, every })
+    }
+
+    /// Interpret the expression in the supplied IANA time zone and store UTC instants.
+    /// # Errors
+    /// Rejects invalid zones, invalid expressions and exhausted schedules.
+    pub fn cron_in_timezone(
+        handler: impl Into<String>,
+        expression: &str,
+        zone: &str,
+        after: Timestamp,
+    ) -> Result<Self> {
+        if zone.is_empty() || zone.contains(char::is_whitespace) {
+            return Err(SchedError::Invalid("invalid IANA time zone"));
+        }
+        let trigger = Self::cron(handler, format!("CRON_TZ={zone} {expression}"), after);
+        trigger.validate_definition()?;
+        Ok(trigger)
     }
 
     pub fn cron(

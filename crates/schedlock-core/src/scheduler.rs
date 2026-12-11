@@ -488,7 +488,6 @@ impl Scheduler {
                     match res {
                         Ok(leases) => {
                             owned_partitions.clear();
-                            self.metrics.set_owned(0);
                             for lease in leases {
                                 let route = Route::new(
                                     self.worker.route.queue(),
@@ -508,6 +507,7 @@ impl Scheduler {
                             }
                         }
                         Err(e) if !e.is_retryable() => {
+                            error!(code=e.diagnostic_code(),"partition rebalance rejected");
                             failure.get_or_insert(e);
                             break;
                         }
@@ -628,12 +628,20 @@ impl Scheduler {
         self.health().draining();
         stop.cancel();
         if let Some(dp) = &self.dynamic_partitions {
-            let _ = tokio::time::timeout(
+            let release = tokio::time::timeout(
                 self.resilience.store_timeout,
                 dp.store
                     .release_partitions(self.worker.route.queue(), self.worker.name()),
             )
-            .await;
+            .await
+            .map_err(SchedError::store)
+            .and_then(|r| r);
+            if let Err(err) = release {
+                warn!(
+                    code = err.diagnostic_code(),
+                    "partition release failed, waiting for expiry"
+                );
+            }
         }
         drop(completions);
         while let Some(result) = workers.join_next().await {
@@ -1013,13 +1021,21 @@ async fn execute(
             }
             unreachable!()
         };
-        let persist = tokio::time::timeout(write_timeout, persist);
+        let persist = async {
+            tokio::time::timeout(write_timeout, persist)
+                .await
+                .map_err(|elapsed| {
+                    metrics.write_error();
+                    error!(?write_timeout, "final write deadline exceeded");
+                    SchedError::store(elapsed)
+                })?
+        };
         tokio::pin!(persist);
         loop {
             tokio::select! {
                 biased;
                 _ = sleep_until(deadline) => return Err(SchedError::LeaseLost),
-                result = &mut persist => return result.map_err(SchedError::store)?,
+                result = &mut persist => return result,
                 _ = sleep_until(heartbeat) => {}
             }
             let sent = Instant::now();
@@ -1029,7 +1045,7 @@ async fn execute(
             );
             let renewal = tokio::select! {
                 biased;
-                result = &mut persist => return result.map_err(SchedError::store)?,
+                result = &mut persist => return result,
                 result = renew => result.map_err(SchedError::store).and_then(|r| r),
             };
             match renewal {

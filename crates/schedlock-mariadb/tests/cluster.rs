@@ -33,6 +33,16 @@ async fn cluster() {
     .await
     .unwrap();
     let pool = sqlx::MySqlPool::connect(&url).await.unwrap();
+    // The test container has no trusted server certificate. Even a URL
+    // explicitly disabling TLS must not downgrade the verified constructor.
+    assert!(
+        MariaDbStore::connect_verified(
+            &format!("{url}?ssl-mode=DISABLED"),
+            std::num::NonZeroU32::new(2).unwrap()
+        )
+        .await
+        .is_err()
+    );
     let mut original = sqlx::migrate!();
     original.migrations.to_mut().truncate(1);
     original.run(&pool).await.unwrap();
