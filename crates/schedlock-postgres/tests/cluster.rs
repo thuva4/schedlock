@@ -40,6 +40,29 @@ async fn cluster() {
         .await
         .is_err()
     );
+    // Keep the TCP connection alive but demote the pooled session. The next
+    // checkout must discard it, even though a simple ping would still work.
+    let check = PostgresStore::pool_options()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let mut session = check.acquire().await.unwrap();
+    let old_id: i64 = sqlx::query_scalar("SELECT pg_backend_pid()::bigint")
+        .fetch_one(&mut *session)
+        .await
+        .unwrap();
+    sqlx::query("SET default_transaction_read_only = on")
+        .execute(&mut *session)
+        .await
+        .unwrap();
+    drop(session);
+    let replacement: i64 = sqlx::query_scalar("SELECT pg_backend_pid()::bigint")
+        .fetch_one(&check)
+        .await
+        .unwrap();
+    assert_ne!(old_id, replacement);
+    check.close().await;
     let mut original = sqlx::migrate!();
     original.migrations.to_mut().truncate(1);
     original.run(&pool).await.unwrap();
@@ -132,6 +155,50 @@ async fn cluster() {
         assert!(matches!(write.await.unwrap(), Err(SchedError::LeaseLost)));
         store.administer(id, Command::Cancel).await.unwrap();
     }
+    // A locked critical job and future high jobs must not hide eligible work.
+    let route = Route::new("rank-probe", 1, 2).unwrap();
+    store.declare_queue(&route, 0).await.unwrap();
+    let critical = Trigger::once("probe", due).with_priority(Priority::Critical);
+    let high = Trigger::once("probe", Utc::now() + Duration::from_secs(3600))
+        .with_priority(Priority::High);
+    let normal = Trigger::once("probe", due);
+    let low = Trigger::once("probe", due).with_priority(Priority::Low);
+    let ids = [critical.id, high.id, normal.id, low.id];
+    store
+        .insert_batch(&route, vec![low, normal, critical, high])
+        .await
+        .unwrap();
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM schedlock_triggers WHERE id=$1 FOR UPDATE")
+        .bind(ids[0].to_string())
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap();
+    let worker = Worker::new("probe", route.clone()).unwrap();
+    let claimed = store
+        .claim_for(&worker, 2, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(
+        claimed.iter().map(|c| c.job.id).collect::<Vec<_>>(),
+        ids[2..]
+    );
+    lock.rollback().await.unwrap();
+    store
+        .update(claimed[0].lease, Update::Permanent("test".into()))
+        .await
+        .unwrap();
+    store.complete_trigger(claimed[1].lease).await.unwrap();
+    let snapshot = store.queue_stats(&route).await.unwrap();
+    assert_eq!(
+        (snapshot.due, snapshot.dead_letters, snapshot.expired_leases),
+        (1, 1, 0)
+    );
+    for id in &ids[..2] {
+        store.administer(*id, Command::Cancel).await.unwrap();
+    }
+    store.administer(ids[2], Command::Discard).await.unwrap();
+    conformance::handler_admission(store.clone()).await;
     conformance::handler_errors(store.clone()).await;
     conformance::outbox(store.clone()).await;
     conformance::routing(store.clone()).await;

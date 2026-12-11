@@ -981,3 +981,56 @@ pub async fn partitions_and_priority(store: Arc<dyn PartitionStore>) {
             .is_empty()
     );
 }
+
+/// A busy handler must not lease its backlog or block unrelated jobs.
+/// # Panics
+/// Panics if the healthy job cannot start while the limited handler is busy.
+pub async fn handler_admission(store: Arc<dyn ClusterStore>) {
+    let route = Route::new("handler-admission", 0, 1).unwrap();
+    store.declare_queue(&route, 0).await.unwrap();
+    let due = Utc::now() - Duration::from_secs(60);
+    let first = Trigger::once("limited", due).with_priority(Priority::Critical);
+    let second =
+        Trigger::once("limited", due + Duration::from_secs(1)).with_priority(Priority::Critical);
+    let healthy = Trigger::once("healthy", due);
+    let ids = (first.id, second.id, healthy.id);
+    store
+        .insert_batch(&route, vec![first, second, healthy])
+        .await
+        .unwrap();
+    let mut scheduler = Scheduler::builder(store.clone())
+        .concurrency(2)
+        .build()
+        .unwrap()
+        .with_worker(Worker::new("mixed", route.clone()).unwrap());
+    scheduler
+        .limit_handler("limited", 1, Duration::ZERO, None)
+        .unwrap();
+    let stop = CancellationToken::new();
+    let finish = stop.clone();
+    scheduler.register_with_context("limited", move |ctx| async move {
+        ctx.shutdown.cancelled().await;
+        Ok(())
+    });
+    scheduler.register("healthy", move |_| {
+        finish.cancel();
+        async { Ok(()) }
+    });
+    timeout(Duration::from_secs(5), scheduler.run(stop))
+        .await
+        .unwrap()
+        .unwrap();
+    for id in [ids.0, ids.2] {
+        assert_eq!(
+            store.get(id).await.unwrap().unwrap().state,
+            State::Completed
+        );
+    }
+    let pending = store.get(ids.1).await.unwrap().unwrap();
+    assert_eq!(pending.state, State::Pending);
+    assert_eq!(pending.retries, 0);
+    assert!(store.history(ids.1, 0, 10).await.unwrap().is_empty());
+    let stats = store.queue_stats(&route).await.unwrap();
+    assert_eq!(stats.due, 1);
+    store.administer(ids.1, Command::Cancel).await.unwrap();
+}

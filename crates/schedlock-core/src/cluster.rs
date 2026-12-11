@@ -91,6 +91,7 @@ pub struct Worker {
     pub route: Route,
     name: String,
     partition_token: Option<Uuid>,
+    pub(crate) excluded: Vec<String>,
 }
 
 impl Default for Worker {
@@ -99,6 +100,7 @@ impl Default for Worker {
             route: Route::default(),
             name: Uuid::new_v4().to_string(),
             partition_token: None,
+            excluded: Vec::new(),
         }
     }
 }
@@ -111,6 +113,7 @@ impl Worker {
         Ok(Self {
             name: name.into(),
             partition_token: None,
+            excluded: Vec::new(),
             route,
         })
     }
@@ -120,6 +123,12 @@ impl Worker {
     pub fn with_partition_token(mut self, token: Uuid) -> Self {
         self.partition_token = Some(token);
         self
+    }
+
+    /// Handlers currently at a concurrency, rate or circuit-breaker limit.
+    /// Custom stores that implement claim_with_context must skip them before leasing.
+    pub fn excluded_handlers(&self) -> &[String] {
+        &self.excluded
     }
 
     pub fn partition_token(&self) -> Option<Uuid> {

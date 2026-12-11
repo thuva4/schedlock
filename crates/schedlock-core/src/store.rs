@@ -304,6 +304,11 @@ pub trait JobStore: Send + Sync + 'static {
         limit: u32,
         ttl: Duration,
     ) -> Result<Vec<(Claim, Option<TraceCarrier>)>> {
+        // Older stores cannot filter by handler. Wait for local gates to reopen
+        // instead of claiming work that cannot start.
+        if !worker.excluded_handlers().is_empty() {
+            return Ok(Vec::new());
+        }
         Ok(self
             .claim_for(worker, limit, ttl)
             .await?
@@ -488,6 +493,7 @@ impl JobStore for MemoryStore {
                     && task.queue() == route.queue()
                     && task.partition() == route.partition()
                     && task.revision() <= route.revision()
+                    && !worker.excluded_handlers().contains(&row.trigger.handler)
             })
             .filter_map(|(row, _)| {
                 row.due_at()
