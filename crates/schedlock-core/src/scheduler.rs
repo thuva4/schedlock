@@ -131,7 +131,7 @@ pub struct Scheduler {
     strict_handlers: bool,
     resilience: Resilience,
     cancellation_grace: Duration,
-    drain_timeout: Duration,
+    drain_timeout: Option<Duration>,
     write_timeout: Duration,
     metrics: Metrics,
     worker: Worker,
@@ -171,7 +171,7 @@ impl Scheduler {
             strict_handlers: false,
             resilience: Resilience::default(),
             cancellation_grace: Duration::from_millis(100),
-            drain_timeout: Duration::from_secs(30),
+            drain_timeout: None,
             write_timeout: Duration::from_secs(30),
             metrics: Metrics::default(),
             worker: Worker::default(),
@@ -223,7 +223,7 @@ impl Scheduler {
                 return Err(SchedError::Invalid("invalid persistence timeout"));
             }
         }
-        self.drain_timeout = drain;
+        self.drain_timeout = Some(drain);
         self.write_timeout = write;
         Ok(self)
     }
@@ -330,8 +330,8 @@ impl Scheduler {
         self
     }
 
-    /// Limit a handler on this scheduler. Waiting consumes an execution slot
-    /// and counts toward the execution deadline. Zero spacing allows bursts.
+    /// Limit a handler before claiming work. Gated schedulers admit one job per
+    /// poll. Use separate queues for independent capacity. Zero spacing allows bursts.
     /// The breaker pauses new starts after consecutive transient failures.
     /// # Errors
     /// Rejects invalid concurrency, cooldown or time arithmetic.
@@ -354,12 +354,14 @@ impl Scheduler {
         self.gates.insert(
             name.into(),
             Arc::new(HandlerGate {
-                permits: tokio::sync::Semaphore::new(concurrency),
+                concurrency,
                 spacing,
                 breaker,
                 state: std::sync::Mutex::new(GateState {
                     next: Instant::now(),
                     failures: 0,
+                    active: 0,
+                    starting: false,
                 }),
             }),
         );
@@ -396,7 +398,17 @@ impl Scheduler {
     /// Returns the first non-lease-loss worker or persistence error after draining the replica.
     pub async fn run(self, stop: CancellationToken) -> Result<()> {
         let draining = stop.child_token();
-        let limit = self.drain_timeout;
+        let limit = self.drain_timeout.unwrap_or_else(|| {
+            // Include an in-flight claim and renewal, then cleanup and persistence.
+            self.resilience
+                .execution_timeout
+                .saturating_add(self.resilience.store_timeout.saturating_mul(2))
+                .saturating_add(self.cancellation_grace)
+                .saturating_add(self.write_timeout)
+        });
+        if Instant::now().checked_add(limit).is_none() {
+            return Err(SchedError::Invalid("shutdown deadline overflow"));
+        }
         let run = self.run_inner(draining.clone());
         tokio::pin!(run);
         tokio::select! {
@@ -537,10 +549,22 @@ impl Scheduler {
                     } else {
                         &self.worker
                     };
+                    // One poller per scheduler makes local admission serial. Recheck
+                    // gates after each claim so a batch cannot overbook a permit.
+                    let mut filtered;
+                    let (worker, limit) = if self.gates.is_empty() || self.outbox.is_some() {
+                        (worker, free.min(512))
+                    } else {
+                        filtered = worker.clone();
+                        for (name, gate) in &self.gates {
+                            if !gate.available() { filtered.excluded.push(name.clone()); }
+                        }
+                        (&filtered, 1)
+                    };
                     let started = Instant::now();
                     let batch = tokio::time::timeout(
                         self.resilience.store_timeout,
-                        self.store.claim_with_context(worker, free.min(512), self.config.lease_duration),
+                        self.store.claim_with_context(worker, limit, self.config.lease_duration),
                     )
                     .await
                     .map_err(SchedError::store)
@@ -577,7 +601,9 @@ impl Scheduler {
                                     failure.get_or_insert(SchedError::Invalid("unregistered handler"));
                                     continue;
                                 }
-                                let gate = self.gates.get(&claim.job.handler).cloned();
+                                let gate = if self.outbox.is_none() {
+                                    self.gates.get(&claim.job.handler).map(HandlerGate::reserve)
+                                } else { None };
                                 let span = info_span!("schedlock.run", id = %claim.job.id,
                                     handler = %claim.job.handler, retries = claim.job.retries,
                                     scheduled_at = %claim.job.scheduled_at);
@@ -753,7 +779,7 @@ struct Outbox {
 }
 
 struct HandlerGate {
-    permits: tokio::sync::Semaphore,
+    concurrency: usize,
     spacing: Duration,
     breaker: Option<(u32, Duration)>,
     state: std::sync::Mutex<GateState>,
@@ -762,48 +788,61 @@ struct HandlerGate {
 struct GateState {
     next: Instant,
     failures: u32,
+    active: usize,
+    starting: bool,
 }
 
 impl HandlerGate {
-    async fn run(&self, handler: Handler, ctx: JobContext) -> JobResult {
-        let _permit = self
-            .permits
-            .acquire()
-            .await
-            .expect("private semaphore stays open");
-        loop {
-            let next = {
-                let mut state = self.state.lock().unwrap();
-                let now = Instant::now();
-                if state.next <= now {
-                    state.next = now + self.spacing;
-                    break;
-                }
-                state.next
-            };
-            sleep_until(next).await;
-        }
-        let mut attempt = GateAttempt {
-            gate: self,
+    fn available(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.active < self.concurrency && !state.starting && state.next <= Instant::now()
+    }
+
+    // A failure from another job may open the breaker while this claim is
+    // in flight. Honor the admission already given, then block new claims.
+    fn reserve(self: &Arc<Self>) -> GateAttempt {
+        let mut state = self.state.lock().unwrap();
+        state.active += 1;
+        state.starting = !self.spacing.is_zero();
+        GateAttempt {
+            gate: self.clone(),
+            started: false,
             failed: true,
-        };
+        }
+    }
+}
+
+struct GateAttempt {
+    gate: Arc<HandlerGate>,
+    started: bool,
+    failed: bool,
+}
+
+impl GateAttempt {
+    async fn run(mut self, handler: Handler, ctx: JobContext) -> JobResult {
+        {
+            let mut state = self.gate.state.lock().unwrap();
+            state.starting = false;
+            state.next = state.next.max(Instant::now() + self.gate.spacing);
+            self.started = true;
+        }
         let result = handler(ctx).await;
-        attempt.failed = matches!(result, Err(JobError::Transient(_)));
+        self.failed = matches!(result, Err(JobError::Transient(_)));
         result
     }
 }
 
-// A panic or a dropped in-flight handler also counts toward the breaker.
-struct GateAttempt<'a> {
-    gate: &'a HandlerGate,
-    failed: bool,
-}
-impl Drop for GateAttempt<'_> {
+impl Drop for GateAttempt {
     fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap();
+        state.active -= 1;
+        if !self.started {
+            state.starting = false;
+            return;
+        }
         let Some((limit, cooldown)) = self.gate.breaker else {
             return;
         };
-        let mut state = self.gate.state.lock().unwrap();
         if self.failed {
             state.failures += 1;
             if state.failures >= limit {
@@ -817,7 +856,7 @@ impl Drop for GateAttempt<'_> {
 }
 
 struct Delivery {
-    gate: Option<Arc<HandlerGate>>,
+    gate: Option<GateAttempt>,
     store: Arc<dyn JobStore>,
     completions: Option<Sender>,
     outbox: Option<Outbox>,

@@ -32,7 +32,9 @@ pub const SCHEMA: &str = concat!(
     "\n",
     include_str!("../migrations/0006_scale.sql"),
     "\n",
-    include_str!("../migrations/0007_revision.sql")
+    include_str!("../migrations/0007_revision.sql"),
+    "\n",
+    include_str!("../migrations/0008_queue_access.sql")
 );
 
 #[derive(Clone)]
@@ -92,6 +94,13 @@ impl PostgresStore {
     pub fn pool_options() -> PgPoolOptions {
         PgPoolOptions::new()
             .acquire_timeout(Duration::from_secs(5))
+            .max_lifetime(Duration::from_secs(600))
+            .idle_timeout(Duration::from_secs(120))
+            // Replace the pool ping with a writer check. False retires the socket.
+            .test_before_acquire(false)
+            .before_acquire(|conn,_| Box::pin(async move {
+                sqlx::query_scalar::<_,bool>("SELECT current_setting('transaction_read_only') = 'off' AND NOT pg_is_in_recovery()").fetch_one(conn).await
+            }))
             .after_connect(|conn, _meta| {
                 Box::pin(async move {
                     let read_only: bool = sqlx::query_scalar(
@@ -487,49 +496,64 @@ impl PostgresStore {
             return Ok(Vec::new());
         }
         if let Some(token) = worker.partition_token() {
-            let until: Option<Timestamp> = sqlx::query_scalar(
-                "SELECT locked_until FROM schedlock_partitions WHERE queue_name=$1 AND partition_id=$2 AND owner=$3 AND lease_token=$4 FOR SHARE")
-                .bind(route.queue()).bind(i32::from(route.partition())).bind(worker.name()).bind(token.to_string())
-                .fetch_optional(&mut *tx).await.map_err(db_error)?;
-            let now: Timestamp = sqlx::query_scalar("SELECT clock_timestamp()")
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(db_error)?;
-            if until.is_none_or(|expiry| expiry <= now) {
+            let current: Option<bool> = sqlx::query_scalar(
+                "WITH held AS MATERIALIZED (
+                    SELECT locked_until FROM schedlock_partitions WHERE queue_name=$1
+                    AND partition_id=$2 AND owner=$3 AND lease_token=$4 FOR SHARE
+                 ) SELECT locked_until > clock_timestamp() FROM held",
+            )
+            .bind(route.queue())
+            .bind(i32::from(route.partition()))
+            .bind(worker.name())
+            .bind(token.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?;
+            if current != Some(true) {
                 return Err(SchedError::LeaseLost);
             }
         }
+        // Equality on every index key before due_at bounds each probe.
+        // Lock only the remaining capacity, including after skipping busy rows.
         let query = if route.revision() == 1 {
             "SELECT *, statement_timestamp() AS _now FROM schedlock_triggers
              WHERE queue_name=$1 AND partition_id=$2 AND min_revision=1
-               AND due_at<=statement_timestamp()
-             ORDER BY priority, due_at, id LIMIT $3 FOR UPDATE SKIP LOCKED"
+               AND priority=$3 AND due_at<=statement_timestamp()
+               AND (cardinality($5::text[])=0 OR COALESCE(definition->>'handler','')<>ALL($5))
+             ORDER BY due_at,id LIMIT $4 FOR UPDATE SKIP LOCKED"
         } else {
             "SELECT *, statement_timestamp() AS _now FROM schedlock_triggers
-             WHERE queue_name=$1 AND partition_id=$2 AND min_revision<=$3
-               AND due_at<=statement_timestamp()
-             ORDER BY priority, due_at, id LIMIT $4 FOR UPDATE SKIP LOCKED"
+             WHERE queue_name=$1 AND partition_id=$2 AND min_revision<=$6
+               AND priority=$3 AND due_at<=statement_timestamp()
+               AND (cardinality($5::text[])=0 OR COALESCE(definition->>'handler','')<>ALL($5))
+             ORDER BY due_at,id LIMIT $4 FOR UPDATE SKIP LOCKED"
         };
-        let mut query = sqlx::query(query)
-            .bind(route.queue())
-            .bind(i32::from(route.partition()));
-        if route.revision() > 1 {
-            query = query.bind(i32::from(route.revision()));
+        let mut rows = Vec::new();
+        for rank in 0_i16..4 {
+            let remaining = limit - rows.len() as u32;
+            if remaining == 0 {
+                break;
+            }
+            let mut probe = sqlx::query(query)
+                .bind(route.queue())
+                .bind(i32::from(route.partition()))
+                .bind(rank)
+                .bind(i64::from(remaining))
+                .bind(worker.excluded_handlers());
+            if route.revision() > 1 {
+                probe = probe.bind(i32::from(route.revision()));
+            }
+            rows.extend(probe.fetch_all(&mut *tx).await.map_err(db_error)?);
         }
-        let rows = query
-            .bind(i64::from(limit))
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(db_error)?;
         if rows.is_empty() {
             tx.rollback().await.map_err(db_error)?;
             return Ok(Vec::new());
         }
-        let at: Timestamp = rows[0].try_get("_now").map_err(db_error)?;
-        validate_claim(at, ttl)?;
         let mut claims = Vec::with_capacity(rows.len());
         let mut changes = Vec::with_capacity(rows.len());
         for raw in rows {
+            let at: Timestamp = raw.try_get("_now").map_err(db_error)?;
+            validate_claim(at, ttl)?;
             // Decode per row so one invalid definition cannot block the whole queue.
             let id: String = raw.try_get("id").map_err(SchedError::store)?;
             let decoded = Row::from_row(&raw)
@@ -582,32 +606,35 @@ impl PostgresStore {
                 .pop()
                 .ok_or(SchedError::LeaseLost)?;
         }
-        let mut tx = self.pool.begin().await.map_err(db_error)?;
         let key = lease.id.to_string();
         if let Update::Renew(ttl) = update {
-            // Lock first. Sample database time after any waits, including cap admission.
-            let queue: String = sqlx::query_scalar(
-                "SELECT queue_name FROM schedlock_triggers WHERE id=$1 AND state='Running' AND lease_id=$2 FOR UPDATE")
-                .bind(&key).bind(lease.token.to_string()).fetch_optional(&mut *tx).await.map_err(db_error)?
-                .ok_or(SchedError::LeaseLost)?;
-            let unlimited = self.queues.read().unwrap().get(&queue) == Some(&0);
-            if !unlimited {
-                sqlx::query("SELECT name FROM schedlock_queues WHERE name=$1 AND max_active > 0 FOR NO KEY UPDATE")
-                    .bind(queue).fetch_optional(&mut *tx).await.map_err(db_error)?;
-            }
-            let at: Timestamp = sqlx::query_scalar("SELECT clock_timestamp()")
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(db_error)?;
-            validate_claim(at, ttl)?;
-            let until = at + chrono::TimeDelta::microseconds(ttl.as_micros() as i64);
-            let rows = sqlx::query("UPDATE schedlock_triggers SET locked_until=GREATEST(locked_until, $1) WHERE id=$2 AND locked_until>$3")
-                .bind(until).bind(key).bind(at).execute(&mut *tx).await.map_err(db_error)?.rows_affected();
-            if rows == 0 {
-                return Err(SchedError::LeaseLost);
-            }
-            return tx.commit().await.map_err(db_error);
+            validate_claim(Utc::now(), ttl)?;
+            // Materialization orders the clock read after the row lock. Only
+            // limited queues also lock the queue row before checking expiry.
+            let rows = sqlx::query(
+                "WITH held AS MATERIALIZED (
+                    SELECT queue_name FROM schedlock_triggers
+                    WHERE id=$1 AND state='Running' AND lease_id=$2 FOR UPDATE
+                 ), capped AS MATERIALIZED (
+                    SELECT q.name FROM schedlock_queues q JOIN held ON q.name=held.queue_name
+                    WHERE q.max_active>0 FOR NO KEY UPDATE OF q
+                 ), checked AS MATERIALIZED (
+                    SELECT clock_timestamp() AS at FROM held LEFT JOIN capped ON capped.name=held.queue_name
+                 )
+                 UPDATE schedlock_triggers t
+                 SET locked_until=GREATEST(t.locked_until,checked.at+$3::interval)
+                 FROM checked WHERE t.id=$1 AND t.state='Running' AND t.lease_id=$2
+                   AND t.locked_until>checked.at")
+                .bind(key).bind(lease.token.to_string())
+                .bind(sqlx::postgres::types::PgInterval {months:0, days:0, microseconds:ttl.as_micros() as i64})
+                .execute(&self.pool).await.map_err(db_error)?.rows_affected();
+            return if rows == 1 {
+                Ok(())
+            } else {
+                Err(SchedError::LeaseLost)
+            };
         }
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
         let raw = sqlx::query("SELECT * FROM schedlock_triggers WHERE id = $1 FOR UPDATE")
             .bind(key)
             .fetch_optional(&mut *tx)
@@ -994,14 +1021,14 @@ impl ClusterStore for PostgresStore {
     async fn queue_stats(&self, route: &Route) -> Result<QueueStats> {
         let (due, dead, expired, oldest, now) =
             sqlx::query_as::<_, (i64, i64, i64, Option<Timestamp>, Timestamp)>(
-                "SELECT COUNT(CASE WHEN due_at <= statement_timestamp() THEN 1 END),
-             COUNT(CASE WHEN state='DeadLetter' THEN 1 END),
-             COUNT(CASE WHEN locked_until <= statement_timestamp() THEN 1 END),
-             MIN(CASE WHEN due_at <= statement_timestamp() THEN due_at END), statement_timestamp()
-             FROM schedlock_triggers WHERE queue_name=$1 AND partition_id=$2",
+                "SELECT due.n,
+                (SELECT count(*) FROM schedlock_triggers WHERE queue_name=$1 AND partition_id=$2 AND state='DeadLetter'),
+                (SELECT count(*) FROM schedlock_triggers WHERE queue_name=$1 AND partition_id=$2 AND locked_until<=statement_timestamp()),
+                due.oldest, statement_timestamp()
+             FROM (SELECT count(*) AS n, min(due_at) AS oldest FROM schedlock_triggers
+                   WHERE queue_name=$1 AND partition_id=$2 AND due_at<=statement_timestamp()) due",
             )
-            .bind(route.queue())
-            .bind(i32::from(route.partition()))
+            .bind(route.queue()).bind(i32::from(route.partition()))
             .fetch_one(&self.pool)
             .await
             .map_err(db_error)?;
@@ -1033,14 +1060,36 @@ impl ClusterStore for PostgresStore {
         after: Option<Uuid>,
         limit: u32,
     ) -> Result<Vec<Summary>> {
-        sqlx::query_as::<_,(String,String,String,Timestamp)>(
-            "SELECT id,state,control,scheduled_at FROM schedlock_triggers WHERE queue_name=$1 AND partition_id=$2 AND id>$3 AND ($4::text IS NULL OR definition->>'handler'=$4) ORDER BY id LIMIT $5")
-            .bind(route.queue()).bind(i32::from(route.partition()))
-            .bind(after.map(|v|v.to_string()).unwrap_or_default())
-            .bind(handler).bind(i64::from(limit.min(1000))).fetch_all(&self.pool).await.map_err(db_error)?
-            .into_iter().map(|(id,state,control,scheduled_at)| Ok(Summary {
-                id:id.parse().map_err(SchedError::store)?,state:state.parse()?,control:control.parse()?,scheduled_at
-            })).collect()
+        if handler.is_some_and(|name| name.len() > MAX_HANDLER_LEN) {
+            return Ok(Vec::new());
+        }
+        let sql = if handler.is_some() {
+            "SELECT id,state,control,scheduled_at FROM schedlock_triggers WHERE queue_name=$1 AND partition_id=$2 AND id>$3 AND left(definition->>'handler',128)=$4 ORDER BY id LIMIT $5"
+        } else {
+            "SELECT id,state,control,scheduled_at FROM schedlock_triggers WHERE queue_name=$1 AND partition_id=$2 AND id>$3 ORDER BY id LIMIT $4"
+        };
+        let mut query = sqlx::query_as::<_, (String, String, String, Timestamp)>(sql)
+            .bind(route.queue())
+            .bind(i32::from(route.partition()))
+            .bind(after.map(|v| v.to_string()).unwrap_or_default());
+        if let Some(name) = handler {
+            query = query.bind(name);
+        }
+        query
+            .bind(i64::from(limit.min(1000)))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_error)?
+            .into_iter()
+            .map(|(id, state, control, scheduled_at)| {
+                Ok(Summary {
+                    id: id.parse().map_err(SchedError::store)?,
+                    state: state.parse()?,
+                    control: control.parse()?,
+                    scheduled_at,
+                })
+            })
+            .collect()
     }
 
     async fn declare_queue(&self, route: &Route, max_active: u32) -> Result<()> {

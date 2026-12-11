@@ -35,6 +35,10 @@ Keep the same UUID and scheduled instant across retries and recovery.
    The index isolates revision 1 from newer work. Revision 2 and later still
    filter older compatible revisions in priority order. For large incompatible
    backlogs use different queues or partitions during rollout.
+   Apply migration 0008 before upgrading workers. It adds indexes for queue
+   pagination, handler lookup and dead letters. MariaDB also adds a virtual
+   handler key and a queue guard table. Grant workers SELECT on the guard
+   table. Budget extra disk space and index maintenance for these lookups.
 
    **Large databases.** Rehearse DDL with a copy of production data. Standard
    PostgreSQL index builds block writes. With an external migrator, run `CREATE INDEX CONCURRENTLY` (e.g.
@@ -95,6 +99,7 @@ Never assume that restoring scheduler state rolls back external effects.
    share and measure poll traffic when increasing partition counts.
    Limited queues serialize admission across all partitions. MariaDB locks on
    the queue can delay inserts into that queue during foreign key validation.
+   For MariaDB, use the optional guard procedure below to avoid this conflict.
    Reserve caps for dependencies that require them. A cap bounds live
    leases. A stale process can still perform external work after losing its
    lease, so deduplicate each effect.
@@ -131,6 +136,42 @@ Failures and renewals use individual writes. A failed transaction can cause
 several retries. Use a lease duration comfortably above the store timeout.
 The scheduler polls immediately after receiving work, then doubles its idle
 delay with jitter up to the configured ceiling.
+
+## Queue admission and isolation
+
+Claims probe each priority separately in descending priority order. Each
+query locks at most the remaining batch capacity and skips locked jobs.
+This trades up to four queries per partition for bounded index ranges
+when many future jobs have higher priority. A sustained critical backlog
+can starve lower priorities. Give latency-sensitive work its own queue.
+
+With `limit_handler`, the scheduler requests one job at a time and excludes
+busy handlers before claiming. A claim already admitted when a breaker
+opens can still start. Unclaimed jobs keep their retry budget and remain
+subject to their misfire policy. Custom stores using the default
+`claim_with_context` pause all claims while a gate is closed. To isolate
+handlers, honor `Worker::excluded_handlers()` in the store query or use
+separate schedulers on different queues. For high rates, use separate
+queues so unrestricted work can retain normal batching.
+
+### MariaDB queue guards
+
+By default the database uses the existing queue row for coordination.
+To isolate admission, renewal and rebalancing from insert foreign-key
+checks, upgrade all replicas through migration 0008 and drain consumers
+of the selected queue. With the queue idle, insert one persistent guard
+using the provisioning account. For example, for a queue named reports,
+run the following statement once.
+
+```sql
+INSERT INTO schedlock_queue_guards(name) VALUES ('reports');
+```
+
+Restart consumers together. Every replica checks this table in the
+transaction. Do not change guard membership while workers are active.
+Before rolling back to workers that lock the original queue row, drain
+consumers again and remove the selected guard. Admission still serializes
+within a capped queue.
 
 ## Optional transactional outbox
 
@@ -175,8 +216,11 @@ timeouts when supplying a custom pool via `new(pool)`. Both SQL stores expose
 writer-only endpoint and platform TCP keepalives. For a pool with verified
 TLS and hostname validation use `connect_verified(url, max_connections)`.
 The constructor overrides weaker URL modes. Both connection helpers reject
-new sessions reporting read-only mode. Connections already open during a
-promotion still require endpoint fencing and pool recovery. Budget one pooled connection
+new sessions reporting read-only mode. A writer check replaces the pool ping
+on reuse. A read-only result closes that connection. An already checked-out
+connection can still fail during promotion. Route new connections to a fenced
+writer. The helper pools use a 10-minute maximum lifetime and 2-minute idle
+timeout. Custom pools must configure equivalent checks. Budget one pooled connection
 per PostgreSQL listener. Use session pooling or a direct connection for LISTEN.
 Notifications are optional hints to all listeners on that queue. Scheduled
 future inserts rely on polling. Keep the
@@ -188,8 +232,10 @@ On polling errors the scheduler doubles the upper delay bound up to the cap
 and chooses a delay from the upper half of that range. Successful polls reset
 the bound. Final writes retry with the same lease token and continue renewing
 the lease even while awaiting batch replies. A final result has at most eight
-attempts and 30 seconds by default. The entire shutdown has a separate 30-second
-limit. Configure both with `with_persistence_limits(write, drain)`. A permanent
+attempts and 30 seconds by default. The default shutdown limit is the execution timeout
+plus two store timeouts, cancellation grace and the write timeout. This gives
+340.1 seconds with the defaults. Set the pod termination grace above this
+budget or configure an explicit shorter drain. Configure both with `with_persistence_limits(write, drain)`. A permanent
 rejection, exhausted write budget or writer panic stops admission. At the drain
 deadline, the scheduler aborts local tasks and returns an error. Unconfirmed
 work can be reclaimed when leases expire. Use the logged operation, code and
@@ -294,7 +340,8 @@ on restart. The registry aggregates workers on the same route and ignores
 duplicate handle registrations. Dynamic schedulers use `partition="dynamic"`
 and report `schedlock_owned_partitions`. Collect `queue_stats(&route)` on a
 separate schedule for every partition, including unowned partitions. It counts
-all revisions and can scan historical rows. Cache the result for scrapes and
+all revisions with separate due, expired-lease and dead-letter queries in one
+statement. Exact counts still scale with backlog. Cache results for scrapes and
 append `stats.prometheus()` once per partition. Alert on rising
 `schedlock_oldest_due_seconds`, `schedlock_due_jobs`, `schedlock_expired_leases`
 and `schedlock_dead_letters`. `schedlock_execution_seconds` measures attempt time including final

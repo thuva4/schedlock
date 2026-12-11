@@ -43,6 +43,29 @@ async fn cluster() {
         .await
         .is_err()
     );
+    // Keep the TCP connection alive but demote the pooled session. The next
+    // checkout must discard it, even though a simple ping would still work.
+    let check = MariaDbStore::pool_options()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let mut session = check.acquire().await.unwrap();
+    let old_id: i64 = sqlx::query_scalar("SELECT CAST(CONNECTION_ID() AS SIGNED)")
+        .fetch_one(&mut *session)
+        .await
+        .unwrap();
+    sqlx::query("SET SESSION tx_read_only = 1")
+        .execute(&mut *session)
+        .await
+        .unwrap();
+    drop(session);
+    let replacement: i64 = sqlx::query_scalar("SELECT CAST(CONNECTION_ID() AS SIGNED)")
+        .fetch_one(&check)
+        .await
+        .unwrap();
+    assert_ne!(old_id, replacement);
+    check.close().await;
     let mut original = sqlx::migrate!();
     original.migrations.to_mut().truncate(1);
     original.run(&pool).await.unwrap();
@@ -135,6 +158,87 @@ async fn cluster() {
         assert!(matches!(write.await.unwrap(), Err(SchedError::LeaseLost)));
         store.administer(id, Command::Cancel).await.unwrap();
     }
+    {
+        // Exercise the optional admission mutex. The held queue lock must
+        // allow the insert's FK check and still serialize capped admissions.
+        let route = Route::new("guarded", 0, 1).unwrap();
+        store.declare_queue(&route, 1).await.unwrap();
+        sqlx::query("INSERT INTO schedlock_queue_guards(name) VALUES ('guarded')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut guard = pool.begin().await.unwrap();
+        sqlx::query("SELECT name FROM schedlock_queue_guards WHERE name='guarded' FOR UPDATE")
+            .fetch_one(&mut *guard)
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            store.insert_batch(&route, vec![Trigger::once("probe", due)]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let worker = Worker::new("guard-test", route).unwrap();
+        let claim = store.claim_for(&worker, 1, Duration::from_secs(30));
+        tokio::pin!(claim);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut claim)
+                .await
+                .is_err()
+        );
+        guard.commit().await.unwrap();
+        let lease = claim.await.unwrap().pop().unwrap().lease;
+        store
+            .extend_lease(lease, Duration::from_secs(30))
+            .await
+            .unwrap();
+        store.complete_trigger(lease).await.unwrap();
+    }
+    // A locked critical job and future high jobs must not hide eligible work.
+    let route = Route::new("rank-probe", 1, 2).unwrap();
+    store.declare_queue(&route, 0).await.unwrap();
+    let critical = Trigger::once("probe", due).with_priority(Priority::Critical);
+    let high = Trigger::once("probe", Utc::now() + Duration::from_secs(3600))
+        .with_priority(Priority::High);
+    let normal = Trigger::once("probe", due);
+    let low = Trigger::once("probe", due).with_priority(Priority::Low);
+    let ids = [critical.id, high.id, normal.id, low.id];
+    store
+        .insert_batch(&route, vec![low, normal, critical, high])
+        .await
+        .unwrap();
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM schedlock_triggers WHERE id=? FOR UPDATE")
+        .bind(ids[0].to_string())
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap();
+    let worker = Worker::new("probe", route.clone()).unwrap();
+    let claimed = store
+        .claim_for(&worker, 2, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(
+        claimed.iter().map(|c| c.job.id).collect::<Vec<_>>(),
+        ids[2..]
+    );
+    lock.rollback().await.unwrap();
+    store
+        .update(claimed[0].lease, Update::Permanent("test".into()))
+        .await
+        .unwrap();
+    store.complete_trigger(claimed[1].lease).await.unwrap();
+    let snapshot = store.queue_stats(&route).await.unwrap();
+    assert_eq!(
+        (snapshot.due, snapshot.dead_letters, snapshot.expired_leases),
+        (1, 1, 0)
+    );
+    for id in &ids[..2] {
+        store.administer(*id, Command::Cancel).await.unwrap();
+    }
+    store.administer(ids[2], Command::Discard).await.unwrap();
+    conformance::handler_admission(store.clone()).await;
     conformance::handler_errors(store.clone()).await;
     conformance::outbox(store.clone()).await;
     conformance::routing(store.clone()).await;

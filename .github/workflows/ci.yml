@@ -28,6 +28,7 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
           cargo check -p schedlock --no-default-features --locked
+          cargo check -p schedlock-core --tests --no-default-features --locked
           cargo check -p schedlock --features postgres --locked
           cargo check -p schedlock --features mariadb --locked
           cargo doc --no-deps --workspace --all-features --locked

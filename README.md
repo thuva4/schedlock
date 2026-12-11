@@ -176,8 +176,9 @@ The job stays leased until expiry, when a compatible replica can reclaim it.
 To limit a dependency on each replica, call
 `scheduler.limit_handler("parse", 4, Duration::from_millis(20), Some((5, Duration::from_secs(10))))?`.
 This allows four concurrent calls, spaces starts by 20 ms and pauses new calls
-for 10 seconds after five consecutive transient failures. Waiting counts
-against the execution deadline. Use a separate queue for independent capacity.
+for 10 seconds after five consecutive transient failures. The built-in stores
+skip throttled handlers before claiming jobs. A gated scheduler claims one job
+per poll. Use separate queues for independent capacity and batched throughput.
 
 ## Delivery and recovery
 
@@ -235,17 +236,19 @@ cargo run -p schedlock --example operations
 Use `PostgresStore::connect_verified(url, max_connections)` or
 `MariaDbStore::connect_verified(url, max_connections)` with a nonzero pool
 size and a trusted server certificate. The regular `connect` method honors
-the URL TLS policy. Both constructors check new connections for read-only mode.
+the URL TLS policy. Both constructors check new and reused connections for read-only mode.
 
 - Set `with_persistence_limits(write, drain)` to bound each final result and
-  the entire shutdown. Both default to 30 seconds. Fatal persistence errors
+  the entire shutdown. Writes default to 30 seconds. The default drain covers
+  execution, cancellation grace, two store calls and final persistence
+  (340.1 seconds with default settings). Fatal persistence errors
   stop admission and initiate drain. Reconcile uncertain effects by occurrence ID.
 - Use `store.get_by_key(&key)` and `store.list_queue(&route, handler, after, limit)`
   for administration. Use `store.queue_stats(&route).await?.prometheus()` for
   backlog, oldest due age, expired leases and dead letters.
 - With the `opentelemetry` feature, call `trigger.with_current_trace()` inside
   the producer span to propagate trace context through storage and dispatch.
-- Apply migrations through 0007 before starting these workers. See the
+- Apply migrations through 0008 before starting these workers. See the
   [operations guide](docs/OPERATIONS.md) for deployment and rollback.
 
 ## API compatibility
