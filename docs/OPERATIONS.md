@@ -58,6 +58,12 @@ commit DDL independently. After a partial migration, stop workers and compare
 the actual schema with all migration files before restoring or completing the
 upgrade. Do not clear a dirty migration marker without verifying the schema.
 
+Before using zoned cron schedules, upgrade every worker that can claim them.
+The serialized cron expression includes a `CRON_TZ=Area/Location` prefix.
+Older workers can quarantine those expressions. Use revision gating or a
+separate queue during rollout. For consistent daylight saving rules, deploy
+the same time zone data on all replicas. Test local schedules at transitions.
+
 **Rollback.** Stop new replicas first. Export the control and history records.
 An older worker can execute paused work. Restore the pre-upgrade backup into
 an isolated database, reconcile work completed since backup and verify pending
@@ -166,7 +172,11 @@ idle-transaction timeouts (`30s`, `5s`, `15s`); configure equivalent session
 timeouts when supplying a custom pool via `new(pool)`. Both SQL stores expose
 `pool_options()` so callers can set `max_connections`, `idle_timeout` and
 `max_lifetime` while retaining the session settings. Use verified TLS, a
-writer-only endpoint and platform TCP keepalives. Budget one pooled connection
+writer-only endpoint and platform TCP keepalives. For a pool with verified
+TLS and hostname validation use `connect_verified(url, max_connections)`.
+The constructor overrides weaker URL modes. Both connection helpers reject
+new sessions reporting read-only mode. Connections already open during a
+promotion still require endpoint fencing and pool recovery. Budget one pooled connection
 per PostgreSQL listener. Use session pooling or a direct connection for LISTEN.
 Notifications are optional hints to all listeners on that queue. Scheduled
 future inserts rely on polling. Keep the

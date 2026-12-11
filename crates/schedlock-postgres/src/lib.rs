@@ -94,13 +94,17 @@ impl PostgresStore {
             .acquire_timeout(Duration::from_secs(5))
             .after_connect(|conn, _meta| {
                 Box::pin(async move {
-                    sqlx::query(
-                        "SELECT set_config('statement_timeout', '30s', false),
+                    let read_only: bool = sqlx::query_scalar(
+                        "SELECT current_setting('transaction_read_only') = 'on',
+                                set_config('statement_timeout', '30s', false),
                                 set_config('lock_timeout', '5s', false),
                                 set_config('idle_in_transaction_session_timeout', '15s', false)",
                     )
-                    .execute(conn)
+                    .fetch_one(conn)
                     .await?;
+                    if read_only {
+                        return Err(sqlx::Error::Protocol("read-only scheduler endpoint".into()));
+                    }
                     Ok(())
                 })
             })
@@ -112,11 +116,30 @@ impl PostgresStore {
     /// # Errors
     /// Returns a store error if the URL is invalid or the connection cannot be established.
     pub async fn connect(url: &str) -> Result<Self> {
-        let options = PgConnectOptions::from_str(url).map_err(SchedError::store)?;
-        let pool = Self::pool_options()
-            .connect_with(options)
-            .await
-            .map_err(db_error)?;
+        let options = PgConnectOptions::from_str(url).map_err(db_error)?;
+        Self::open(options, Self::pool_options()).await
+    }
+
+    /// Connect with certificate and hostname verification even when the URL
+    /// requests a weaker TLS mode. Refuse read-only servers on new connections.
+    /// # Errors
+    /// Rejects invalid URLs, connection errors and failed verification.
+    pub async fn connect_verified(
+        url: &str,
+        max_connections: std::num::NonZeroU32,
+    ) -> Result<Self> {
+        let options = PgConnectOptions::from_str(url)
+            .map_err(db_error)?
+            .ssl_mode(sqlx::postgres::PgSslMode::VerifyFull);
+        Self::open(
+            options,
+            Self::pool_options().max_connections(max_connections.get()),
+        )
+        .await
+    }
+
+    async fn open(options: PgConnectOptions, pool_options: PgPoolOptions) -> Result<Self> {
+        let pool = pool_options.connect_with(options).await.map_err(db_error)?;
         Ok(Self::new(pool))
     }
 
@@ -230,6 +253,10 @@ impl Wakeup for PostgresWakeup {
 fn db_error(err: sqlx::Error) -> SchedError {
     let Some(db) = err.as_database_error() else {
         return match err {
+            sqlx::Error::PoolTimedOut => SchedError::database("pool_timeout".into(), true, err),
+            sqlx::Error::Io(_) => SchedError::database("connection_io".into(), true, err),
+            sqlx::Error::PoolClosed => SchedError::database("pool_closed".into(), false, err),
+            sqlx::Error::Tls(_) => SchedError::database("tls".into(), false, err),
             sqlx::Error::Configuration(_)
             | sqlx::Error::ColumnNotFound(_)
             | sqlx::Error::ColumnDecode { .. }

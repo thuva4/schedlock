@@ -114,6 +114,13 @@ store.insert(Trigger::cron("audit", "30 0 9 ? * MON 2027", now)).await?;
 Cron schedules start strictly after the supplied base. Five fields start with
 minutes and use Sunday 0 or 7. Seven fields add seconds at the start and a
 year at the end, with Sunday 1. Use weekday names to avoid ambiguity.
+To run a fixed local time, use
+`Trigger::cron_in_timezone("report", "30 1 * * *", "Europe/London", now)?`.
+The scheduler stores the IANA zone with the expression and keeps occurrence
+timestamps in UTC. A fixed time in the spring gap runs at the first valid
+instant. A repeated fixed time runs once at the earlier instant. Upgrade
+all consumers before submitting zoned expressions.
+
 The parser is Croner. Six fields and aliases such as `@daily` are rejected.
 
 Use `Trigger::with_priority(Priority::Critical | High | Normal | Low)` to
@@ -224,6 +231,11 @@ cargo run -p schedlock --example operations
 ```
 
 ## Production controls
+
+Use `PostgresStore::connect_verified(url, max_connections)` or
+`MariaDbStore::connect_verified(url, max_connections)` with a nonzero pool
+size and a trusted server certificate. The regular `connect` method honors
+the URL TLS policy. Both constructors check new connections for read-only mode.
 
 - Set `with_persistence_limits(write, drain)` to bound each final result and
   the entire shutdown. Both default to 30 seconds. Fatal persistence errors

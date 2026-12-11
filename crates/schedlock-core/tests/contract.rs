@@ -226,3 +226,41 @@ fn retry_overflow_dead_letters_instead_of_reclaim_loop() {
     );
     assert_eq!(Trigger::once("v7", at(0)).id.get_version_num(), 7);
 }
+
+#[tokio::test]
+async fn zoned_cron_survives_storage_and_clock_changes() {
+    let utc = |s: &str| s.parse::<Timestamp>().unwrap();
+    for (base, first, next) in [
+        (
+            "2026-03-29T00:00:00Z",
+            "2026-03-29T01:00:00Z",
+            "2026-03-30T00:30:00Z",
+        ),
+        (
+            "2026-10-24T23:00:00Z",
+            "2026-10-25T00:30:00Z",
+            "2026-10-26T01:30:00Z",
+        ),
+    ] {
+        let at = utc(first);
+        let store = MemoryStore::with_clock(move || at);
+        let job =
+            Trigger::cron_in_timezone("local", "30 1 * * *", "Europe/London", utc(base)).unwrap();
+        let id = job.id;
+        let restored = serde_json::from_value(serde_json::to_value(&job).unwrap()).unwrap();
+        store.insert(restored).await.unwrap();
+        let claim = store
+            .claim_due_triggers(1, std::time::Duration::from_secs(30))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(claim.job.scheduled_at, at);
+        store.complete_trigger(claim.lease).await.unwrap();
+        assert_eq!(
+            store.get(id).await.unwrap().unwrap().scheduled_at,
+            utc(next)
+        );
+    }
+    assert!(Trigger::cron_in_timezone("bad", "0 9 * * *", "Nowhere/Invalid", Utc::now()).is_err());
+}
