@@ -167,8 +167,8 @@ store.migrate().await?;
 `connect()` sets a 5-second pool acquisition timeout and session-level
 statement, lock, and idle-transaction timeouts (`30s`, `5s`, `15s`). Use
 `connect_verified(url, max_connections)` in production for verified TLS and
-writer checks, or `new(pool)` to supply an existing SQLx pool with equivalent
-limits.
+writer checks, or `new(pool)` to supply an existing SQLx 0.9 pool with
+equivalent limits. Use the store’s `sqlx` re-export to match its pool type.
 
 The built-in migrator uses SQLx's migration history table. If your application
 already manages migrations, apply the

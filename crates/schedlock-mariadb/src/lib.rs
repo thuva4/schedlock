@@ -954,7 +954,7 @@ impl MariaDbStore {
 }
 
 fn push_case_opt<'a, T>(
-    write: &mut sqlx::QueryBuilder<'a, sqlx::MySql>,
+    write: &mut sqlx::QueryBuilder<sqlx::MySql>,
     col: &str,
     entries: impl Iterator<Item = (&'a str, Option<T>)> + Clone,
 ) where
@@ -981,7 +981,7 @@ fn push_case_opt<'a, T>(
 
 async fn update_ids(
     conn: &mut MySqlConnection,
-    mut write: sqlx::QueryBuilder<'_, sqlx::MySql>,
+    mut write: sqlx::QueryBuilder<sqlx::MySql>,
     batch: &[(LeaseState, Event)],
 ) -> Result<()> {
     write.push(" WHERE id IN (");

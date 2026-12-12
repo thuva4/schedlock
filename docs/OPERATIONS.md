@@ -228,7 +228,7 @@ TLS and hostname validation use `connect_verified(url, max_connections)`.
 The constructor overrides weaker URL modes. Both connection helpers reject
 new sessions reporting read-only mode. On checkout, the pool checks the
 writer only after a connection has been idle for at least one second.
-SQLx 0.8.6 still pings connections when returning them to the pool.
+SQLx 0.9.1 pings connections when returning them to the pool.
 Repeated busy checkouts can skip the writer check indefinitely. A read can reach
 the former writer, and a write can fail during promotion. The store closes
 the connection on PostgreSQL `25006` or MariaDB `1290` or `1792` and returns

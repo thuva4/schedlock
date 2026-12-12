@@ -17,6 +17,16 @@ use tokio::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 
+// Let SQLx infer the backend and generate the correct bind placeholders.
+macro_rules! with_pool {
+    ($db:expr, |$pool:ident| $body:block) => {
+        match $db {
+            Database::Pg($pool) => $body,
+            Database::Maria($pool) => $body,
+        }
+    };
+}
+
 #[path = "capacity/ledger.rs"]
 mod ledger;
 
@@ -137,7 +147,7 @@ impl Database {
         .map_err(|e| e.to_string())
     }
 
-    async fn count(&self, query: &str) -> i64 {
+    async fn count(&self, query: &'static str) -> i64 {
         match self {
             Self::Pg(pool) => sqlx::query_scalar(query).fetch_one(pool).await.unwrap(),
             Self::Maria(pool) => sqlx::query_scalar(query).fetch_one(pool).await.unwrap(),
@@ -171,18 +181,14 @@ impl Database {
     async fn effects(&self, start: i64) -> Vec<Effect> {
         let select = "SELECT e.id,e.scheduled_us,e.started_us,e.attempts,e.worker,t.state
             FROM effects e JOIN schedlock_triggers t ON t.id=e.id WHERE e.scheduled_us >= ";
-        match self {
-            Self::Pg(pool) => sqlx::query_as(&format!("{select}$1"))
-                .bind(start)
+        with_pool!(self, |pool| {
+            sqlx::QueryBuilder::new(select)
+                .push_bind(start)
+                .build_query_as()
                 .fetch_all(pool)
                 .await
-                .unwrap(),
-            Self::Maria(pool) => sqlx::query_as(&format!("{select}?"))
-                .bind(start)
-                .fetch_all(pool)
-                .await
-                .unwrap(),
-        }
+                .unwrap()
+        })
     }
 }
 

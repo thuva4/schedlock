@@ -2,22 +2,7 @@
 use super::*;
 
 impl Database {
-    async fn exec(&self, sql: &str) {
-        match self {
-            Self::Pg(pool) => sqlx::query(sql)
-                .execute(pool)
-                .await
-                .unwrap()
-                .rows_affected(),
-            Self::Maria(pool) => sqlx::query(sql)
-                .execute(pool)
-                .await
-                .unwrap()
-                .rows_affected(),
-        };
-    }
-
-    async fn wait_count(&self, query: &str, expected: i64) {
+    async fn wait_count(&self, query: &'static str, expected: i64) {
         timeout(Duration::from_secs(90), async {
             while self.count(query).await != expected {
                 sleep(TICK).await;
@@ -47,10 +32,19 @@ async fn replica(db: Database) {
         .unwrap();
     // Allocate an integer for the existing effects ledger. Never interpolate pod names.
     let number = i32::from_le_bytes(Uuid::new_v4().as_bytes()[..4].try_into().unwrap());
-    db.exec(&format!(
-        "INSERT INTO replicas VALUES ({number},{rev},'{id}',0)"
-    ))
-    .await;
+    with_pool!(&db, |pool| {
+        sqlx::QueryBuilder::new("INSERT INTO replicas VALUES (")
+            .push_bind(number)
+            .push(", ")
+            .push_bind(i32::from(rev))
+            .push(", ")
+            .push_bind(id.to_string())
+            .push(", 0)")
+            .build()
+            .execute(pool)
+            .await
+            .unwrap();
+    });
     let config = Config {
         concurrency: 32,
         poll_interval: Duration::from_millis(20),
@@ -121,10 +115,14 @@ async fn replica(db: Database) {
     x.unwrap();
     y.unwrap();
     println!("{}", metrics.prometheus());
-    db.exec(&format!(
-        "UPDATE replicas SET drained=1 WHERE worker={number}"
-    ))
-    .await;
+    with_pool!(&db, |pool| {
+        sqlx::QueryBuilder::new("UPDATE replicas SET drained=1 WHERE worker=")
+            .push_bind(number)
+            .build()
+            .execute(pool)
+            .await
+            .unwrap();
+    });
 }
 
 async fn rollout(db: &Database) {
@@ -229,13 +227,15 @@ async fn recover(db: &Database) {
             EventKind::Succeeded
         ]
     );
-    assert_eq!(
-        db.count(&format!(
-            "SELECT COUNT(*) FROM effects WHERE id='{id}' AND attempts=2"
-        ))
-        .await,
-        1
-    );
+    let recovered: i64 = with_pool!(db, |pool| {
+        sqlx::QueryBuilder::new("SELECT COUNT(*) FROM effects WHERE attempts=2 AND id=")
+            .push_bind(id.to_string())
+            .build_query_scalar()
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    });
+    assert_eq!(recovered, 1);
     assert!(db.store().owner(id).await.unwrap().is_none());
     println!("Pod loss: recovered {id}, two deliveries, one effect, one success");
 }
@@ -316,7 +316,11 @@ pub(super) async fn run(action: &str) {
     match action {
         "init" => {
             db.prepare(false).await;
-            db.exec("CREATE TABLE replicas(worker INT PRIMARY KEY,revision INT, startup VARCHAR(36), drained INT)").await;
+            let ddl = "CREATE TABLE replicas(worker INT PRIMARY KEY, revision INT,
+                startup VARCHAR(36), drained INT)";
+            with_pool!(&db, |pool| {
+                sqlx::query(ddl).execute(pool).await.unwrap();
+            });
             db.store().declare_queue(&lane(), 2).await.unwrap();
         }
         "worker" => replica(db).await,

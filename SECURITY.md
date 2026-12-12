@@ -32,21 +32,15 @@ It does not certify the deployment, its access controls or its handlers.
 
 ## Dependency review
 
-Run `cargo audit` for the unfiltered report. The initial scan reported six
-vulnerabilities. Updating Testcontainers to 0.28 moved the test-only archive
-dependency to 0.6.4, clearing four advisory IDs. Two findings remain in the
-lockfile. The CI review keeps them visible and checks these exact conditions.
+The 2026-12-12 scan of the workspace lockfile found no known vulnerabilities.
+SQLx 0.9.1 removes the dependency on `rsa` and allows the lockfile to use
+`libsqlite3-sys` 0.40.0. CI fails on any vulnerability that `cargo audit` reports.
 
-| Finding | Scope and decision |
-| --- | --- |
-| [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html) | SQLx resolves libsqlite3-sys 0.30.1 in the lockfile. The all-target workspace tree has no compiled SQLite consumer. Reassess before enabling any SQLite feature. |
-| [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html) | Only sqlx-mysql 0.8.6 brings in rsa 0.9.10. Its connection/auth.rs uses public-key encryption. The advisory concerns private-key operations. No scheduler code uses RSA private keys. Reassess any additional consumer or driver change. |
-
-The audit also flags chrono 0.4.46 and test-only astral-tokio-tar 0.6.4 as
+The audit flags chrono 0.4.46 and test-only astral-tokio-tar 0.6.4 as
 unmaintained. Track their replacements during dependency updates. Changing the
 SQLx major dependency requires compatibility testing because the pool types
 are public. A downstream application must audit its own resolved dependency
-tree. A successful CI review still includes the two findings above.
+tree.
 
 Report suspected issues privately to the repository owner. Include the affected
 revision and conditions. Remove secrets and private payloads from evidence.
