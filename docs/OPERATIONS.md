@@ -508,7 +508,10 @@ using these measurements to size a deployment.
 
 ## Sustained throughput test
 
-Use a dedicated Docker runner. Run each backend separately.
+Use a dedicated Docker runner to measure capacity. Run each backend separately.
+To run both sustained jobs on GitHub-hosted runners, select **Run workflow**
+in the CI workflow. Pushes and pull requests still run the shorter capacity
+and burst tests. The sustained threshold applies only to the manual jobs.
 
 ```sh
 SCHEDLOCK_10K=1 DB_BACKEND=postgres cargo test --release --locked -p schedlock --all-features --test capacity -- --ignored --nocapture
