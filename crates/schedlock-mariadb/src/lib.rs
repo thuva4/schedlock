@@ -155,6 +155,21 @@ impl MariaDbStore {
             .await
             .map_err(SchedError::store)
     }
+
+    async fn begin_range_scan<'c>(
+        &self,
+        conn: &'c mut MySqlConnection,
+    ) -> Result<sqlx::Transaction<'c, sqlx::MySql>> {
+        // Range scans at REPEATABLE READ can gap-lock concurrent inserts.
+        if !self.session_read_committed {
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                .execute(&mut *conn)
+                .await
+                .map_err(db_error)?;
+        }
+        conn.begin().await.map_err(db_error)
+    }
+
     // A database-side cutover keeps every replica on the same lock. Existing
     // queues continue using the original mutex until the guard is provisioned.
     async fn lock_queue(conn: &mut MySqlConnection, queue: &str) -> Result<()> {
@@ -463,14 +478,7 @@ impl MariaDbStore {
                 return Ok(Vec::new());
             }
         }
-        // Range scans at REPEATABLE READ can gap-lock concurrent inserts.
-        if !self.session_read_committed {
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                .execute(&mut *conn)
-                .await
-                .map_err(db_error)?;
-        }
-        let mut tx = conn.begin().await.map_err(db_error)?;
+        let mut tx = self.begin_range_scan(conn).await?;
         // Limited queues serialize admissions and renewals. No queue mutex
         // is needed for the immutable, unlimited default or cap=0 queues.
         let limit = if cap == 0 {
@@ -809,11 +817,7 @@ impl AdminStore for MariaDbStore {
 
     async fn purge_completed_before(&self, before: Timestamp) -> Result<u64> {
         retry_write!(self, |conn| {
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                .execute(&mut *conn)
-                .await
-                .map_err(db_error)?;
-            let mut tx = conn.begin().await.map_err(db_error)?;
+            let mut tx = self.begin_range_scan(conn).await?;
             let keys = sqlx::query_scalar::<_, String>(
                 "SELECT id FROM schedlock_triggers
                 WHERE state='Completed' AND registration IS NULL AND completed_at < ?
@@ -850,11 +854,7 @@ impl AdminStore for MariaDbStore {
 
     async fn prune_history(&self, before: Timestamp) -> Result<u64> {
         retry_write!(self, |conn| {
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                .execute(&mut *conn)
-                .await
-                .map_err(db_error)?;
-            let mut tx = conn.begin().await.map_err(db_error)?;
+            let mut tx = self.begin_range_scan(conn).await?;
             let keys = sqlx::query_scalar::<_, i64>("SELECT seq FROM schedlock_history WHERE recorded_at < ? ORDER BY recorded_at, seq LIMIT 1000 FOR UPDATE SKIP LOCKED")
                 .bind(before).fetch_all(&mut *tx).await.map_err(db_error)?;
             if keys.is_empty() { tx.rollback().await.map_err(db_error)?; return Ok(0); }
