@@ -1,0 +1,63 @@
+name: Scheduled Security & Drift
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  RUST_BACKTRACE: 1
+
+jobs:
+  audit:
+    name: Dependency advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Check dependency advisories
+        run: |
+          cargo audit --json > "$RUNNER_TEMP/audit.json" || test "$?" -eq 1
+          python3 scripts/review-audit.py < "$RUNNER_TEMP/audit.json"
+
+  toolchain:
+    name: Toolchain (${{ matrix.toolchain }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable, beta]
+    continue-on-error: ${{ matrix.toolchain == 'beta' }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.toolchain }}
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
+      - name: Run core tests
+        run: |
+          cargo test --locked -p schedlock-core --all-features --lib
+          cargo test --locked -p schedlock-core --all-features --test contract --test resilience --test otel
