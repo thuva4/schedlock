@@ -386,4 +386,4 @@ the base revision and tests upgrades from the original `0001` schema.
 
 ## License
 
-Licensed under the [MIT License](Cargo.toml).
+Licensed under the [MIT License](LICENSE).

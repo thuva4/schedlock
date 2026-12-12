@@ -5,9 +5,12 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 version = "0.1.0"
+rust-version = "1.94"
 license = "MIT"
 repository = "https://github.com/thuva4/schedlock"
 readme = "README.md"
+keywords = ["scheduler", "jobs", "cron", "postgres", "async"]
+categories = ["asynchronous", "database-interfaces"]
 
 [workspace.dependencies]
 schedlock-core = { path = "crates/schedlock-core", version = "0.1.0" }
