@@ -1,22 +1,27 @@
 //! PostgreSQL 14+ backend. Run [`PostgresStore::migrate`] before starting replicas.
 use async_trait::async_trait;
 use schedlock_core::*;
-use sqlx::{FromRow, Row as _};
 use sqlx::{
-    PgConnection, PgPool,
+    Acquire, PgConnection, PgPool,
     postgres::{PgConnectOptions, PgListener, PgPoolOptions},
     types::Json,
 };
+use sqlx::{FromRow, Row as _};
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
     str::FromStr,
-    sync::{Arc, RwLock},
+    sync::{Arc, LazyLock, RwLock},
     time::Duration,
 };
 use tokio::sync::Notify;
 
 pub use sqlx;
+
+/// Optional SQL for a dedicated high-throughput database after migration 0008.
+/// Reduces index maintenance at the cost of slower administration queries.
+/// Apply separately during provisioning, before starting workers.
+pub const THROUGHPUT_PROFILE: &str = include_str!("../profiles/throughput.sql");
 
 /// Raw schema for deployments that manage their own migrations.
 pub const SCHEMA: &str = concat!(
@@ -37,12 +42,19 @@ pub const SCHEMA: &str = concat!(
     include_str!("../migrations/0008_queue_access.sql")
 );
 
+#[derive(Clone, Copy)]
+enum Notifications {
+    Disabled,
+    Queue,
+    Partition,
+}
+
 #[derive(Clone)]
 pub struct PostgresStore {
     jitter: Jitter,
     pool: PgPool,
     history: bool,
-    notify: bool,
+    notify: Notifications,
     queues: Arc<RwLock<HashMap<String, i64>>>,
 }
 
@@ -52,7 +64,7 @@ impl PostgresStore {
             pool,
             jitter: Jitter::default(),
             history: true,
-            notify: false,
+            notify: Notifications::Disabled,
             queues: Arc::new(RwLock::new(HashMap::from([("default".into(), 0)]))),
         }
     }
@@ -74,8 +86,30 @@ impl PostgresStore {
     /// for use with [`PostgresStore::wakeup`].
     #[must_use]
     pub fn with_wakeup_notifications(mut self, enabled: bool) -> Self {
-        self.notify = enabled;
+        self.notify = if enabled {
+            Notifications::Queue
+        } else {
+            Notifications::Disabled
+        };
         self
+    }
+
+    /// Publish wakeups only for the destination queue and partition. Pair
+    /// this with [Self::partition_wakeup] on statically assigned consumers.
+    /// This replaces any previous queue-wide notification setting.
+    #[must_use]
+    pub fn with_partition_notifications(mut self) -> Self {
+        self.notify = Notifications::Partition;
+        self
+    }
+
+    /// Listen on a single partition across all revisions. To keep LISTEN
+    /// off a transaction pool, use a store with a separate session pool here.
+    pub fn partition_wakeup(&self, route: &Route) -> Arc<dyn Wakeup> {
+        Arc::new(PostgresWakeup::new(
+            self.pool.clone(),
+            partition_channel(route.queue(), route.partition()),
+        ))
     }
 
     /// Subscribe to PostgreSQL `LISTEN`/`NOTIFY` wakeups for `queue`.
@@ -91,20 +125,29 @@ impl PostgresStore {
     }
 
     /// Customize pool sizing and lifetime while keeping session timeouts.
+    /// Check writer status on connect and after at least one second idle.
+    /// A busy connection can encounter a read-only error on its next write.
     pub fn pool_options() -> PgPoolOptions {
         PgPoolOptions::new()
             .acquire_timeout(Duration::from_secs(5))
             .max_lifetime(Duration::from_secs(600))
             .idle_timeout(Duration::from_secs(120))
-            // Replace the pool ping with a writer check. False retires the socket.
+            // Check idle sessions here. A write error retires a busy demoted session.
             .test_before_acquire(false)
-            .before_acquire(|conn,_| Box::pin(async move {
-                sqlx::query_scalar::<_,bool>("SELECT current_setting('transaction_read_only') = 'off' AND NOT pg_is_in_recovery()").fetch_one(conn).await
+            .before_acquire(|conn, meta| Box::pin(async move {
+                if meta.idle_for < Duration::from_secs(1) {
+                    return Ok(true);
+                }
+                sqlx::query_scalar(
+                    "SELECT current_setting('transaction_read_only') = 'off' AND NOT pg_is_in_recovery()",
+                )
+                .fetch_one(conn)
+                .await
             }))
             .after_connect(|conn, _meta| {
                 Box::pin(async move {
                     let read_only: bool = sqlx::query_scalar(
-                        "SELECT current_setting('transaction_read_only') = 'on',
+                        "SELECT current_setting('transaction_read_only') = 'on' OR pg_is_in_recovery(),
                                 set_config('statement_timeout', '30s', false),
                                 set_config('lock_timeout', '5s', false),
                                 set_config('idle_in_transaction_session_timeout', '15s', false)",
@@ -160,14 +203,18 @@ impl PostgresStore {
             .await
             .map_err(SchedError::store)
     }
-    async fn queue_cap(&self, queue: &str) -> Result<i64> {
+    async fn queue_cap<'e>(
+        &self,
+        queue: &str,
+        conn: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    ) -> Result<i64> {
         if let Some(&cap) = self.queues.read().unwrap().get(queue) {
             return Ok(cap);
         }
         let declared =
             sqlx::query_scalar::<_, i64>("SELECT max_active FROM schedlock_queues WHERE name=$1")
                 .bind(queue)
-                .fetch_optional(&self.pool)
+                .fetch_optional(conn)
                 .await
                 .map_err(db_error)?
                 .ok_or(SchedError::Invalid("unknown queue"))?;
@@ -178,14 +225,25 @@ impl PostgresStore {
         Ok(declared)
     }
 
-    async fn notify_queue(&self, queue: &str) {
-        if self.notify {
-            let _ = sqlx::query("SELECT pg_notify($1, '')")
-                .bind(wakeup_channel(queue))
-                .execute(&self.pool)
-                .await;
-        }
+    async fn notify_queue(&self, queue: &str, partition: u16) {
+        let channel = match self.notify {
+            Notifications::Disabled => return,
+            Notifications::Queue => wakeup_channel(queue),
+            Notifications::Partition => partition_channel(queue, partition),
+        };
+        let _ = sqlx::query("SELECT pg_notify($1, '')")
+            .bind(channel)
+            .execute(&self.pool)
+            .await;
     }
+}
+
+fn partition_channel(queue: &str, partition: u16) -> String {
+    // Keep the full partition number even for 96-byte queue names. A shared
+    // prefix can cause a harmless extra poll, never a cross-queue claim.
+    let mut channel = format!("schedlock_p{partition}_{queue}");
+    channel.truncate(63);
+    channel
 }
 
 fn wakeup_channel(queue: &str) -> String {
@@ -309,6 +367,24 @@ where
     }
 }
 
+// Keep the checkout until the operation (including commit) has returned.
+// A demoted connection can still pass SQLx's ping on release.
+macro_rules! retry_write {
+    ($store:expr, |$conn:ident| $op:block) => {
+        retry_transient(|| async {
+            let mut session = $store.pool.acquire().await.map_err(db_error)?;
+            let $conn: &mut PgConnection = &mut session;
+            let result: Result<_> = (async $op).await;
+            if let Err(err) = &result
+                && err.diagnostic_code() == "25006"
+            {
+                session.close_on_drop();
+            }
+            result
+        })
+    };
+}
+
 #[derive(sqlx::FromRow)]
 struct Row {
     id: String,
@@ -374,9 +450,13 @@ async fn write_locked(conn: &mut PgConnection, row: &Record) -> Result<()> {
 
 #[async_trait]
 impl JobStore for PostgresStore {
+    fn supports_handler_batches(&self) -> bool {
+        true
+    }
+
     async fn insert(&self, trigger: Trigger) -> Result<()> {
         let row = Record::pending(trigger)?;
-        retry_transient(|| async {
+        retry_write!(self, |conn| {
             if row.trigger.priority == Priority::Normal {
                 sqlx::query(
                     "INSERT INTO schedlock_triggers
@@ -386,7 +466,7 @@ impl JobStore for PostgresStore {
                 .bind(Json(&row.trigger))
                 .bind(row.scheduled_at)
                 .bind(row.available_at)
-                .execute(&self.pool)
+                .execute(conn)
                 .await
                 .map_err(insert_error)?;
             } else {
@@ -399,7 +479,7 @@ impl JobStore for PostgresStore {
                 .bind(row.scheduled_at)
                 .bind(row.available_at)
                 .bind(row.trigger.priority.rank())
-                .execute(&self.pool)
+                .execute(conn)
                 .await
                 .map_err(insert_error)?;
             }
@@ -407,7 +487,7 @@ impl JobStore for PostgresStore {
         })
         .await?;
         if row.available_at <= Utc::now() {
-            self.notify_queue("default").await;
+            self.notify_queue("default", 0).await;
         }
         Ok(())
     }
@@ -441,41 +521,89 @@ impl JobStore for PostgresStore {
         limit: u32,
         ttl: Duration,
     ) -> Result<Vec<(Claim, Option<TraceCarrier>)>> {
-        retry_transient(|| self.claim_for_once(worker, limit, ttl)).await
+        validate_claim(Utc::now(), ttl)?;
+        retry_write!(self, |conn| {
+            self.claim_for_once(conn, worker, limit, ttl).await
+        })
+        .await
     }
 
     async fn update(&self, lease: Lease, update: Update) -> Result<()> {
-        retry_transient(|| self.update_once(lease, update.clone())).await
+        retry_write!(self, |conn| {
+            self.update_once(conn, lease, update.clone()).await
+        })
+        .await
     }
 
     async fn complete_batch(&self, leases: &[Lease]) -> Result<Vec<Result<()>>> {
-        retry_transient(|| self.complete_batch_once(leases)).await
+        if leases.is_empty() {
+            return Ok(Vec::new());
+        }
+        if leases.len() > 512 {
+            return Err(SchedError::Invalid("batch exceeds 512 leases"));
+        }
+        retry_write!(self, |conn| {
+            self.complete_batch_once(conn, leases).await
+        })
+        .await
     }
+}
+
+// Keep the literal predicate for the partial revision index, even on generic plans.
+static CLAIM_REVISION_ONE: LazyLock<String> = LazyLock::new(|| claim_sql("min_revision=1"));
+static CLAIM_COMPATIBLE: LazyLock<String> = LazyLock::new(|| claim_sql("min_revision<=$5"));
+
+// Each materialized probe locks only the slots left by higher priorities.
+// An outer LIMIT alone could lock an entire batch at every priority.
+fn claim_sql(revision: &str) -> String {
+    let mut remaining = String::from("$3::bigint");
+    let mut probes = Vec::new();
+    let mut results = Vec::new();
+    for rank in 0..4 {
+        probes.push(format!(
+            "p{rank} AS MATERIALIZED (
+                SELECT * FROM schedlock_triggers
+                WHERE queue_name=$1 AND partition_id=$2 AND {revision}
+                  AND priority={rank} AND due_at<=statement_timestamp()
+                  AND (cardinality($4::text[])=0 OR COALESCE(definition->>'handler','')<>ALL($4))
+                ORDER BY due_at,id LIMIT ({remaining}) FOR UPDATE SKIP LOCKED
+            )"
+        ));
+        remaining.push_str(&format!(" - (SELECT count(*) FROM p{rank})"));
+        results.push(format!(
+            "SELECT *, statement_timestamp() AS _now FROM p{rank}"
+        ));
+    }
+    format!(
+        "WITH {} {} ORDER BY priority,due_at,id",
+        probes.join(", "),
+        results.join(" UNION ALL ")
+    )
 }
 
 impl PostgresStore {
     async fn claim_for_once(
         &self,
+        conn: &mut PgConnection,
         worker: &Worker,
         limit: u32,
         ttl: Duration,
     ) -> Result<Vec<(Claim, Option<TraceCarrier>)>> {
         let route = &worker.route;
-        validate_claim(Utc::now(), ttl)?;
-        let cap = self.queue_cap(route.queue()).await?;
+        let cap = self.queue_cap(route.queue(), &mut *conn).await?;
         if cap > 0 {
             let active: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM schedlock_triggers WHERE queue_name=$1 AND locked_until > statement_timestamp()",
             )
             .bind(route.queue())
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *conn)
             .await
             .map_err(db_error)?;
             if active >= cap {
                 return Ok(Vec::new());
             }
         }
-        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let mut tx = conn.begin().await.map_err(db_error)?;
         // Limited queues serialize admissions and renewals. No queue mutex
         // is needed for the immutable, unlimited default or cap=0 queues.
         let limit = if cap == 0 {
@@ -513,42 +641,25 @@ impl PostgresStore {
                 return Err(SchedError::LeaseLost);
             }
         }
-        // Equality on every index key before due_at bounds each probe.
-        // Lock only the remaining capacity, including after skipping busy rows.
-        let query = if route.revision() == 1 {
-            "SELECT *, statement_timestamp() AS _now FROM schedlock_triggers
-             WHERE queue_name=$1 AND partition_id=$2 AND min_revision=1
-               AND priority=$3 AND due_at<=statement_timestamp()
-               AND (cardinality($5::text[])=0 OR COALESCE(definition->>'handler','')<>ALL($5))
-             ORDER BY due_at,id LIMIT $4 FOR UPDATE SKIP LOCKED"
+        let query: &str = if route.revision() == 1 {
+            &CLAIM_REVISION_ONE
         } else {
-            "SELECT *, statement_timestamp() AS _now FROM schedlock_triggers
-             WHERE queue_name=$1 AND partition_id=$2 AND min_revision<=$6
-               AND priority=$3 AND due_at<=statement_timestamp()
-               AND (cardinality($5::text[])=0 OR COALESCE(definition->>'handler','')<>ALL($5))
-             ORDER BY due_at,id LIMIT $4 FOR UPDATE SKIP LOCKED"
+            &CLAIM_COMPATIBLE
         };
-        let mut rows = Vec::new();
-        for rank in 0_i16..4 {
-            let remaining = limit - rows.len() as u32;
-            if remaining == 0 {
-                break;
-            }
-            let mut probe = sqlx::query(query)
-                .bind(route.queue())
-                .bind(i32::from(route.partition()))
-                .bind(rank)
-                .bind(i64::from(remaining))
-                .bind(worker.excluded_handlers());
-            if route.revision() > 1 {
-                probe = probe.bind(i32::from(route.revision()));
-            }
-            rows.extend(probe.fetch_all(&mut *tx).await.map_err(db_error)?);
+        let mut probe = sqlx::query(query)
+            .bind(route.queue())
+            .bind(i32::from(route.partition()))
+            .bind(i64::from(limit))
+            .bind(worker.excluded_handlers());
+        if route.revision() > 1 {
+            probe = probe.bind(i32::from(route.revision()));
         }
+        let rows = probe.fetch_all(&mut *tx).await.map_err(db_error)?;
         if rows.is_empty() {
             tx.rollback().await.map_err(db_error)?;
             return Ok(Vec::new());
         }
+        let mut admit = worker.handler_admission();
         let mut claims = Vec::with_capacity(rows.len());
         let mut changes = Vec::with_capacity(rows.len());
         for raw in rows {
@@ -566,6 +677,9 @@ impl PostgresStore {
                 });
             let event = match decoded {
                 Ok((row, claim, event)) => {
+                    if claim.is_some() && !admit(&row.trigger.handler) {
+                        continue;
+                    }
                     claims.extend(claim.map(|c| (c, row.trigger.trace_context())));
                     changes.push((LeaseState::from(row), event));
                     continue;
@@ -598,10 +712,15 @@ impl PostgresStore {
         Ok(claims)
     }
 
-    async fn update_once(&self, lease: Lease, update: Update) -> Result<()> {
+    async fn update_once(
+        &self,
+        conn: &mut PgConnection,
+        lease: Lease,
+        update: Update,
+    ) -> Result<()> {
         if matches!(update, Update::Complete) {
             return self
-                .complete_batch_once(&[lease])
+                .complete_batch_once(conn, &[lease])
                 .await?
                 .pop()
                 .ok_or(SchedError::LeaseLost)?;
@@ -627,14 +746,14 @@ impl PostgresStore {
                    AND t.locked_until>checked.at")
                 .bind(key).bind(lease.token.to_string())
                 .bind(sqlx::postgres::types::PgInterval {months:0, days:0, microseconds:ttl.as_micros() as i64})
-                .execute(&self.pool).await.map_err(db_error)?.rows_affected();
+                .execute(conn).await.map_err(db_error)?.rows_affected();
             return if rows == 1 {
                 Ok(())
             } else {
                 Err(SchedError::LeaseLost)
             };
         }
-        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let mut tx = conn.begin().await.map_err(db_error)?;
         let raw = sqlx::query("SELECT * FROM schedlock_triggers WHERE id = $1 FOR UPDATE")
             .bind(key)
             .fetch_optional(&mut *tx)
@@ -655,15 +774,13 @@ impl PostgresStore {
         tx.commit().await.map_err(db_error)
     }
 
-    async fn complete_batch_once(&self, leases: &[Lease]) -> Result<Vec<Result<()>>> {
-        if leases.is_empty() {
-            return Ok(Vec::new());
-        }
-        if leases.len() > 512 {
-            return Err(SchedError::Invalid("batch exceeds 512 leases"));
-        }
+    async fn complete_batch_once(
+        &self,
+        conn: &mut PgConnection,
+        leases: &[Lease],
+    ) -> Result<Vec<Result<()>>> {
         let ids: Vec<String> = leases.iter().map(|lease| lease.id.to_string()).collect();
-        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let mut tx = conn.begin().await.map_err(db_error)?;
         let raw_rows = sqlx::query(
             "SELECT id, state, scheduled_at, available_at, resume_at, lease_id, locked_until, retries, last_error FROM schedlock_triggers WHERE id = ANY($1::varchar[]) ORDER BY id FOR UPDATE",
         )
@@ -760,7 +877,10 @@ impl AdminStore for PostgresStore {
     }
 
     async fn administer(&self, id: Uuid, command: Command) -> Result<()> {
-        retry_transient(|| self.administer_once(id, command.clone())).await
+        retry_write!(self, |conn| {
+            self.administer_once(conn, id, command.clone()).await
+        })
+        .await
     }
 
     async fn list(
@@ -818,7 +938,7 @@ impl AdminStore for PostgresStore {
     }
 
     async fn purge_completed_before(&self, before: Timestamp) -> Result<u64> {
-        retry_transient(|| async {
+        retry_write!(self, |conn| {
             Ok(sqlx::query(
                 "DELETE FROM schedlock_triggers WHERE id IN (
                     SELECT id FROM schedlock_triggers
@@ -827,7 +947,7 @@ impl AdminStore for PostgresStore {
                 )",
             )
             .bind(before)
-            .execute(&self.pool)
+            .execute(conn)
             .await
             .map_err(db_error)?
             .rows_affected())
@@ -836,10 +956,10 @@ impl AdminStore for PostgresStore {
     }
 
     async fn prune_history(&self, before: Timestamp) -> Result<u64> {
-        retry_transient(|| async {
+        retry_write!(self, |conn| {
             Ok(sqlx::query("DELETE FROM schedlock_history WHERE seq IN (SELECT seq FROM schedlock_history WHERE recorded_at < $1 ORDER BY recorded_at, seq LIMIT 1000 FOR UPDATE SKIP LOCKED)")
                 .bind(before)
-                .execute(&self.pool)
+                .execute(conn)
                 .await
                 .map_err(db_error)?
                 .rows_affected())
@@ -849,8 +969,13 @@ impl AdminStore for PostgresStore {
 }
 
 impl PostgresStore {
-    async fn administer_once(&self, id: Uuid, command: Command) -> Result<()> {
-        let mut tx = self.pool.begin().await.map_err(db_error)?;
+    async fn administer_once(
+        &self,
+        conn: &mut PgConnection,
+        id: Uuid,
+        command: Command,
+    ) -> Result<()> {
+        let mut tx = conn.begin().await.map_err(db_error)?;
         let key = id.to_string();
         let raw = sqlx::query("SELECT * FROM schedlock_triggers WHERE id = $1 FOR UPDATE")
             .bind(&key)
@@ -1093,14 +1218,20 @@ impl ClusterStore for PostgresStore {
     }
 
     async fn declare_queue(&self, route: &Route, max_active: u32) -> Result<()> {
-        sqlx::query("INSERT INTO schedlock_queues(name,max_active) VALUES ($1,$2) ON CONFLICT (name) DO NOTHING")
-            .bind(route.queue()).bind(i64::from(max_active)).execute(&self.pool).await.map_err(db_error)?;
-        let actual: i64 =
-            sqlx::query_scalar("SELECT max_active FROM schedlock_queues WHERE name=$1")
+        let actual: i64 = retry_write!(self, |conn| {
+            sqlx::query("INSERT INTO schedlock_queues(name,max_active) VALUES ($1,$2) ON CONFLICT (name) DO NOTHING")
                 .bind(route.queue())
-                .fetch_one(&self.pool)
+                .bind(i64::from(max_active))
+                .execute(&mut *conn)
                 .await
                 .map_err(db_error)?;
+
+            sqlx::query_scalar("SELECT max_active FROM schedlock_queues WHERE name=$1")
+                .bind(route.queue())
+                .fetch_one(conn)
+                .await
+                .map_err(db_error)
+        }).await?;
         if actual != i64::from(max_active) {
             return Err(SchedError::Invalid("queue policy mismatch"));
         }
@@ -1128,8 +1259,8 @@ impl ClusterStore for PostgresStore {
         {
             return Uuid::parse_str(&id).map_err(SchedError::store);
         }
-        let id = retry_transient(|| async {
-            let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let id = retry_write!(self, |conn| {
+            let mut tx = conn.begin().await.map_err(db_error)?;
             sqlx::query("INSERT INTO schedlock_triggers
                  (id,definition,state,scheduled_at,available_at,queue_name,partition_id,min_revision,registration,priority)
                  VALUES ($1,$2,'Pending',$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (registration) DO NOTHING")
@@ -1149,7 +1280,7 @@ impl ClusterStore for PostgresStore {
         })
         .await?;
         if r.available_at <= Utc::now() {
-            self.notify_queue(route.queue()).await;
+            self.notify_queue(route.queue(), route.partition()).await;
         }
         Ok(id)
     }
@@ -1159,14 +1290,14 @@ impl ClusterStore for PostgresStore {
             .into_iter()
             .map(Record::pending)
             .collect::<Result<Vec<_>>>()?;
-        retry_transient(|| async {
-            let mut tx = self.pool.begin().await.map_err(db_error)?;
+        retry_write!(self, |conn| {
+            let mut tx = conn.begin().await.map_err(db_error)?;
             insert_rows(&mut tx, route, &rows).await?;
             tx.commit().await.map_err(db_error)
         })
         .await?;
         if rows.iter().any(|r| r.available_at <= Utc::now()) {
-            self.notify_queue(route.queue()).await;
+            self.notify_queue(route.queue(), route.partition()).await;
         }
         Ok(())
     }
@@ -1222,12 +1353,14 @@ async fn insert_rows(conn: &mut PgConnection, route: &Route, rows: &[Record]) ->
 #[async_trait]
 impl OutboxStore for PostgresStore {
     async fn validate_destination(&self, destination: &Route) -> Result<()> {
-        self.queue_cap(destination.queue()).await.map(|_| ())
+        self.queue_cap(destination.queue(), &self.pool)
+            .await
+            .map(|_| ())
     }
 
     async fn dispatch(&self, lease: Lease, destination: &Route) -> Result<Uuid> {
-        let id = retry_transient(|| async {
-            let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let id = retry_write!(self, |conn| {
+            let mut tx = conn.begin().await.map_err(db_error)?;
             let key = lease.id.to_string();
             let raw = sqlx::query("SELECT * FROM schedlock_triggers WHERE id=$1 FOR UPDATE")
                 .bind(&key)
@@ -1254,7 +1387,8 @@ impl OutboxStore for PostgresStore {
             Ok(id)
         })
         .await?;
-        self.notify_queue(destination.queue()).await;
+        self.notify_queue(destination.queue(), destination.partition())
+            .await;
         Ok(id)
     }
 }
@@ -1276,16 +1410,19 @@ impl PartitionStore for PostgresStore {
         }
         let ttl_us = i64::try_from(ttl.as_micros())
             .map_err(|_| SchedError::Invalid("duration too large"))?;
-        retry_transient(|| async {
-            let mut tx = self.pool.begin().await.map_err(db_error)?;
+        retry_write!(self, |conn| {
+            let mut tx = conn.begin().await.map_err(db_error)?;
             sqlx::query("SELECT name FROM schedlock_queues WHERE name=$1 FOR NO KEY UPDATE").bind(queue).fetch_optional(&mut *tx).await.map_err(db_error)?
                 .ok_or(SchedError::Invalid("unknown queue"))?;
             let at: Timestamp = sqlx::query_scalar("SELECT clock_timestamp()").fetch_one(&mut *tx).await.map_err(db_error)?;
             validate_claim(at, ttl)?;
             let expiry = at + chrono::TimeDelta::microseconds(ttl_us);
+            // The queue mutex serializes rebalances. Shared locks fence
+            // releases while allowing claims on other owners' partitions.
+            // Only the following DELETE and upsert need exclusive locks.
             let rows = sqlx::query_as::<_, (i32, String, String, Timestamp)>(
                 "SELECT partition_id, owner, lease_token, locked_until
-                 FROM schedlock_partitions WHERE queue_name=$1 FOR UPDATE",
+                 FROM schedlock_partitions WHERE queue_name=$1 FOR SHARE",
             )
             .bind(queue)
             .fetch_all(&mut *tx)
@@ -1349,11 +1486,11 @@ impl PartitionStore for PostgresStore {
     }
 
     async fn release_partitions(&self, queue: &str, owner: &str) -> Result<()> {
-        retry_transient(|| async {
+        retry_write!(self, |conn| {
             sqlx::query("DELETE FROM schedlock_partitions WHERE queue_name=$1 AND owner=$2")
                 .bind(queue)
                 .bind(owner)
-                .execute(&self.pool)
+                .execute(conn)
                 .await
                 .map_err(db_error)?;
             Ok(())

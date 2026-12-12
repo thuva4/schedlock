@@ -96,7 +96,10 @@ Never assume that restoring scheduler state rolls back external effects.
    accepting a dynamic claim. A stale worker refreshes its assignment. Use
    unique worker names and the same underlying store for claims and ownership.
    Idle sweeps poll each assigned partition separately. Limit each replica's
-   share and measure poll traffic when increasing partition counts.
+   share and measure poll traffic when increasing partition counts. Claims
+   hold a shared lock on the assignment. Rebalancing reads assignments
+   under shared locks and needs exclusive locks only on the assignments
+   it changes or renews. Other partitions can continue claiming work.
    Limited queues serialize admission across all partitions. MariaDB locks on
    the queue can delay inserts into that queue during foreign key validation.
    For MariaDB, use the optional guard procedure below to avoid this conflict.
@@ -139,20 +142,27 @@ delay with jitter up to the configured ceiling.
 
 ## Queue admission and isolation
 
-Claims probe each priority separately in descending priority order. Each
-query locks at most the remaining batch capacity and skips locked jobs.
-This trades up to four queries per partition for bounded index ranges
-when many future jobs have higher priority. A sustained critical backlog
-can starve lower priorities. Give latency-sensitive work its own queue.
+Both SQL stores select candidates in one statement per partition.
+PostgreSQL probes each priority in order, limiting each probe to the
+remaining capacity. MariaDB scans four index ranges in order with one
+batch limit. Both skip locked jobs. Transaction control, queue admission,
+partition validation and writes require additional calls. A sustained
+critical backlog can starve lower priorities.
 
-With `limit_handler`, the scheduler requests one job at a time and excludes
-busy handlers before claiming. A claim already admitted when a breaker
-opens can still start. Unclaimed jobs keep their retry budget and remain
-subject to their misfire policy. Custom stores using the default
-`claim_with_context` pause all claims while a gate is closed. To isolate
-handlers, honor `Worker::excluded_handlers()` in the store query or use
-separate schedulers on different queues. For high rates, use separate
-queues so unrestricted work can retain normal batching.
+With `limit_handler`, each built-in store excludes busy handlers and uses
+a snapshot of available slots for the batch. A handler with nonzero spacing
+can start at most one job per batch. Other handlers can fill remaining slots.
+Jobs that exceed a limit keep their state and retry budget. The store may
+return a short batch. A breaker that opens during the claim does not revoke
+admissions already in progress. Separate queues avoid scanning a large
+backlog of excluded handlers.
+
+Custom stores default to one job per gated poll. The default
+`claim_with_context` pauses claims while a gate is closed. To support
+batches, filter `Worker::excluded_handlers()`, create a fresh
+`Worker::handler_admission()` check per transaction attempt and apply it
+before persisting each lease. Then return true from
+`JobStore::supports_handler_batches()`.
 
 ### MariaDB queue guards
 
@@ -216,15 +226,30 @@ timeouts when supplying a custom pool via `new(pool)`. Both SQL stores expose
 writer-only endpoint and platform TCP keepalives. For a pool with verified
 TLS and hostname validation use `connect_verified(url, max_connections)`.
 The constructor overrides weaker URL modes. Both connection helpers reject
-new sessions reporting read-only mode. A writer check replaces the pool ping
-on reuse. A read-only result closes that connection. An already checked-out
-connection can still fail during promotion. Route new connections to a fenced
-writer. The helper pools use a 10-minute maximum lifetime and 2-minute idle
-timeout. Custom pools must configure equivalent checks. Budget one pooled connection
-per PostgreSQL listener. Use session pooling or a direct connection for LISTEN.
-Notifications are optional hints to all listeners on that queue. Scheduled
-future inserts rely on polling. Keep the
-heartbeat interval plus a slow store call well below the lease duration.
+new sessions reporting read-only mode. On checkout, the pool checks the
+writer only after a connection has been idle for at least one second.
+SQLx 0.8.6 still pings connections when returning them to the pool.
+Repeated busy checkouts can skip the writer check indefinitely. A read can reach
+the former writer, and a write can fail during promotion. The store closes
+the connection on PostgreSQL `25006` or MariaDB `1290` or `1792` and returns
+the error to the caller. Route connections to a fenced writer and close
+old sessions on promotion. The helper pools use a 10-minute maximum lifetime
+and 2-minute idle timeout. Custom pools must configure equivalent checks.
+
+Budget one pooled connection per PostgreSQL listener. Use a direct
+connection or session pooling for `LISTEN`. PgBouncer transaction pooling
+does not preserve listener sessions. If application queries use transaction
+pooling, create a separate `PostgresStore` with a direct or session pool
+for the listener. Queue-wide notifications wake every listener for that
+queue. For static assignments, configure producers with
+`with_partition_notifications()` and consumers with
+`scheduler.with_wakeup(listener_store.partition_wakeup(&route))`.
+This selects a channel per partition across revisions. The two notification
+modes use separate channels. Keep polling enabled during a changeover and
+for future jobs. Long queue names with the same prefix can share a channel
+and cause extra polls.
+
+Keep the heartbeat interval plus a slow store call well below the lease duration.
 A timeout applies separately to each attempt. Database calls made directly
 by the host need application deadlines.
 
@@ -444,6 +469,16 @@ completion reaches durable history.
 
 ## Measure throughput and recovery
 
+Include index maintenance in the write budget. At migration 0008,
+PostgreSQL has ten indexes on `schedlock_triggers`, including the primary
+key and unique registration index. State changes update indexed columns
+and prevent heap-only tuple (HOT) updates. Partial indexes apply only to
+matching rows. Measure WAL volume, dead tuples and autovacuum activity over
+a full claim, completion and retention cycle. InnoDB secondary indexes
+carry the trigger's `VARCHAR(36)` primary key. Track index size and redo
+volume as well as job throughput. Disabling history saves event writes
+but leaves trigger index maintenance unchanged.
+
 The capacity test uses PostgreSQL 16 or MariaDB 11.4 in an isolated container.
 It starts four worker processes on the same runner, each with a 16-connection
 pool shared by the store and its handler, 32 execution slots, 5 ms polling,
@@ -470,6 +505,53 @@ growing. Verify the target on deployment hardware with realistic payloads,
 network latency, replication and downstream work. Test again with one worker
 unavailable. Define an acceptable p99 delay and burst recovery time before
 using these measurements to size a deployment.
+
+## Sustained throughput test
+
+Use a dedicated Docker runner. Run each backend separately.
+
+```sh
+SCHEDLOCK_10K=1 DB_BACKEND=postgres cargo test --release --locked -p schedlock --all-features --test capacity -- --ignored --nocapture
+SCHEDLOCK_10K=1 DB_BACKEND=mariadb cargo test --release --locked -p schedlock --all-features --test capacity -- --ignored --nocapture
+```
+
+The [test](../crates/schedlock/tests/capacity.rs) offers 12,000 jobs/s for
+60 seconds. It requires at least 10,000 completions/s at the cutoff and
+over the full run including drain. The cutoff calculation includes the
+time to observe the count. The test verifies all 720,000 occurrence keys,
+their scheduled times, completed states and single deliveries. A separate
+crash drill checks recovery after a committed effect. History stays enabled.
+
+To reproduce the workload, use these settings.
+
+- Send batches of 120 one-shot jobs with 1 KiB payloads using `insert_batch`.
+  Rotate across four static partitions with up to eight outstanding batches.
+- Run four processes with one partition each, 256 execution slots, a
+  16-connection pool per process and `with_completion_batching()`. The
+  producer has a separate 16-connection pool. A production deployment
+  needs replacement workers for failed partitions.
+- Use a bounded [ledger writer](../crates/schedlock/tests/capacity/ledger.rs)
+  per process. Each handler waits for its effect to commit. Each statement
+  can insert up to 128 effects. The ledger detects duplicate deliveries.
+- PostgreSQL uses 512 MiB shared buffers, a 4 GiB WAL size target and a
+  15-minute checkpoint timeout. MariaDB uses a 1 GiB buffer pool and a
+  1 GiB redo log. The test keeps durable commits enabled.
+
+The test applies the optional throughput profile after migration 0008.
+For your own database, review the scripts below and apply the selected
+profile separately during provisioning. On a populated database, plan
+for DDL locks and disk use. The profile does not change SQLx migration
+history. Check index requirements before each subsequent upgrade.
+
+| Backend | Optional profile | Trade-off | Restore default indexes |
+| --- | --- | --- | --- |
+| PostgreSQL | [Apply](../crates/schedlock-postgres/profiles/throughput.sql) | Slower queue and handler pagination | [Restore](../crates/schedlock-postgres/profiles/restore.sql) |
+| MariaDB | [Apply](../crates/schedlock-mariadb/profiles/throughput.sql) | Slower queue, handler, state and dead-letter queries | [Restore](../crates/schedlock-mariadb/profiles/restore.sql) |
+
+These settings target short, batchable jobs. Test actual handlers and
+replication latency before sizing a deployment. At 10,000 one-shots/s
+with two history events each, retention must eventually remove 30,000
+rows/s. Run a longer test that includes retention, backups and failover.
 
 ## Kubernetes capacity gate
 

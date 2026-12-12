@@ -295,6 +295,11 @@ pub trait JobStore: Send + Sync + 'static {
         }
         self.claim_due_triggers(limit, ttl).await
     }
+    /// Opt in only if the store honors both [Worker::excluded_handlers]
+    /// and [Worker::handler_admission] for every claim attempt.
+    fn supports_handler_batches(&self) -> bool {
+        false
+    }
     /// Return claimed work with any persisted producer context.
     /// # Errors
     /// Propagates claim errors.
@@ -419,6 +424,10 @@ impl MemoryStore {
 
 #[async_trait]
 impl JobStore for MemoryStore {
+    fn supports_handler_batches(&self) -> bool {
+        true
+    }
+
     async fn insert(&self, trigger: Trigger) -> Result<()> {
         let row = Record::pending(trigger)?;
         let mut data = self.data.lock().await;
@@ -503,8 +512,12 @@ impl JobStore for MemoryStore {
             .collect();
         due.sort_unstable();
         let mut claims = Vec::new();
+        let mut admit = worker.handler_admission();
         for (_, _, id) in due.into_iter().take(limit as usize) {
             let row = &mut data.rows.get_mut(&id).unwrap().0;
+            if !admit(&row.trigger.handler) {
+                continue;
+            }
             let event = match row.claim_event(now, ttl) {
                 Ok((claim, event)) => {
                     claims.extend(claim.map(|c| (c, row.trigger.trace_context())));

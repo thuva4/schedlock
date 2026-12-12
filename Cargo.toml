@@ -25,3 +25,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 tokio-util = "0.7"
 tracing = "0.1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
+
+# Keep this build-time proc macro loadable by macOS dyld in release builds.
+[profile.release.package.sqlx-macros]
+strip = false

@@ -17,13 +17,21 @@ use tokio::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 
+#[path = "capacity/ledger.rs"]
+mod ledger;
+
 #[cfg(unix)]
 #[path = "capacity/pods.rs"]
 mod pods;
 
 const REPLICAS: i32 = 4;
+const TARGET: usize = 10_000;
 const PAYLOAD_BYTES: usize = 1024;
 const TICK: Duration = Duration::from_millis(100);
+
+fn high_rate() -> bool {
+    env::var("SCHEDLOCK_10K").as_deref() == Ok("1")
+}
 
 #[derive(Clone)]
 enum Database {
@@ -39,14 +47,14 @@ impl Database {
         timeout(Duration::from_secs(90), async {
             loop {
                 if url.starts_with("postgres:") {
-                    if let Ok(pool) = sqlx::postgres::PgPoolOptions::new()
+                    if let Ok(pool) = PostgresStore::pool_options()
                         .max_connections(16)
                         .connect(url)
                         .await
                     {
                         break Self::Pg(pool);
                     }
-                } else if let Ok(pool) = sqlx::mysql::MySqlPoolOptions::new()
+                } else if let Ok(pool) = MariaDbStore::pool_options()
                     .max_connections(16)
                     .connect(url)
                     .await
@@ -67,7 +75,7 @@ impl Database {
         }
     }
 
-    async fn prepare(&self) {
+    async fn prepare(&self, throughput: bool) {
         let ddl = "CREATE TABLE effects (
             id VARCHAR(36) NOT NULL, scheduled_us BIGINT NOT NULL,
             started_us BIGINT NOT NULL, attempts INT NOT NULL, worker INT NOT NULL,
@@ -76,10 +84,22 @@ impl Database {
             Self::Pg(pool) => {
                 PostgresStore::new(pool.clone()).migrate().await.unwrap();
                 sqlx::query(ddl).execute(pool).await.unwrap();
+                if throughput {
+                    sqlx::raw_sql(postgres::THROUGHPUT_PROFILE)
+                        .execute(pool)
+                        .await
+                        .unwrap();
+                }
             }
             Self::Maria(pool) => {
                 MariaDbStore::new(pool.clone()).migrate().await.unwrap();
                 sqlx::query(ddl).execute(pool).await.unwrap();
+                if throughput {
+                    sqlx::raw_sql(mariadb::THROUGHPUT_PROFILE)
+                        .execute(pool)
+                        .await
+                        .unwrap();
+                }
             }
         }
     }
@@ -161,10 +181,16 @@ fn report(line: String) {
 
 async fn worker(url: String, number: i32) {
     let db = Database::connect(&url).await;
+    let partition = if high_rate() {
+        (number - 1).max(0) as u16
+    } else {
+        0
+    };
+    let route = Route::new("default", partition, 1).unwrap();
     let mut scheduler = Scheduler::new(
         db.store(),
         Config {
-            concurrency: 32,
+            concurrency: if high_rate() { 256 } else { 32 },
             poll_interval: Duration::from_millis(5),
             lease_duration: Duration::from_secs(6),
             heartbeat_interval: Duration::from_secs(1),
@@ -172,7 +198,7 @@ async fn worker(url: String, number: i32) {
     )
     .unwrap()
     .with_completion_batching()
-    .with_worker(Worker::new(&format!("worker-{number}"), Route::default()).unwrap());
+    .with_worker(Worker::new(&format!("worker-{number}"), route).unwrap());
     let stop = CancellationToken::new();
     let eof = stop.clone();
     std::thread::spawn(move || {
@@ -180,10 +206,15 @@ async fn worker(url: String, number: i32) {
         let _ = std::io::stdin().read(&mut byte);
         eof.cancel();
     });
+    let ledger = high_rate().then(|| ledger::Ledger::start(db.clone(), number));
     scheduler.register("persist", move |job| {
         let db = db.clone();
+        let ledger = ledger.clone();
         async move {
-            db.effect(&job, number).await?;
+            match ledger {
+                Some(ledger) => ledger.record(&job).await?,
+                None => db.effect(&job, number).await?,
+            }
             if number == 0 {
                 // The coordinator kills this process after the effect commits.
                 std::future::pending::<()>().await;
@@ -271,34 +302,53 @@ async fn phase(db: &Database, rate: usize, seconds: usize) {
     let end = start + duration;
     let mut submissions = JoinSet::new();
     let mut expected = HashMap::with_capacity(total);
-    let mut accepted = 0;
+    let mut accepted = 0_usize;
     let observer = db.clone();
     let cutoff = tokio::spawn(async move {
         sleep_until(end).await;
         let finished = observer.completed().await - previous;
         (finished, end.elapsed())
     });
-    for i in 0..total {
-        let offset = (i * 1_000_000 / rate) as i64;
-        // Pace in 1ms increments. Backpressure cannot silently move a job's due time.
-        if offset % 1000 == 0 {
-            sleep_until(start + Duration::from_micros(offset as u64)).await;
+    let batch_size = if high_rate() { 120 } else { 1 };
+    let max_in_flight = if high_rate() { 8 } else { 128 };
+    for first in (0..total).step_by(batch_size) {
+        let last = (first + batch_size).min(total);
+        let offset = ((last - 1) * 1_000_000 / rate) as u64;
+        // Preserve every original deadline even when the producer falls behind.
+        if batch_size > 1 || offset.is_multiple_of(1000) {
+            sleep_until(start + Duration::from_micros(offset)).await;
         }
-        while submissions.len() >= 128 {
-            let ack = submissions.join_next().await.unwrap().unwrap();
-            accepted += usize::from(ack <= end);
+        while submissions.len() >= max_in_flight {
+            accepted += submissions.join_next().await.unwrap().unwrap();
         }
-        let due = clock + offset;
-        let job = trigger(Timestamp::from_timestamp_micros(due).unwrap());
-        expected.insert(job.id.to_string(), due);
+        let mut jobs = Vec::with_capacity(last - first);
+        for i in first..last {
+            let due = clock + (i * 1_000_000 / rate) as i64;
+            let job = trigger(Timestamp::from_timestamp_micros(due).unwrap());
+            expected.insert(job.id.to_string(), due);
+            jobs.push(job);
+        }
         let store = store.clone();
         submissions.spawn(async move {
-            store.insert(job).await.expect("submission failed");
-            Instant::now()
+            let count = jobs.len();
+            if batch_size == 1 {
+                store
+                    .insert(jobs.pop().unwrap())
+                    .await
+                    .expect("submission failed");
+            } else {
+                let partition = ((first / batch_size) % REPLICAS as usize) as u16;
+                let route = Route::new("default", partition, 1).unwrap();
+                store
+                    .insert_batch(&route, jobs)
+                    .await
+                    .expect("batch submission failed");
+            }
+            if Instant::now() <= end { count } else { 0 }
         });
     }
     while let Some(ack) = submissions.join_next().await {
-        accepted += usize::from(ack.unwrap() <= end);
+        accepted += ack.unwrap();
     }
     let admission_time = start.elapsed();
     let (finished, observation_delay) = cutoff.await.unwrap();
@@ -350,6 +400,16 @@ async fn phase(db: &Database, rate: usize, seconds: usize) {
         percentile(95),
         percentile(99)
     ));
+    if high_rate() {
+        assert!(
+            finished as f64 / (duration + observation_delay).as_secs_f64() >= TARGET as f64,
+            "completion rate below target at cutoff"
+        );
+        assert!(
+            total as f64 / elapsed >= TARGET as f64,
+            "completion rate below target including drain"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -374,13 +434,35 @@ async fn capacity() {
     };
     let image = GenericImage::new(backend.as_str(), tag).with_exposed_port(port.tcp());
     let container = if backend == "postgres" {
-        image.with_env_var("POSTGRES_PASSWORD", "test")
+        let image = image.with_env_var("POSTGRES_PASSWORD", "test");
+        if high_rate() {
+            image.with_cmd([
+                "postgres",
+                "-c",
+                "shared_buffers=512MB",
+                "-c",
+                "max_wal_size=4GB",
+                "-c",
+                "checkpoint_timeout=15min",
+            ])
+        } else {
+            image
+        }
     } else {
-        image
+        let image = image
             .with_env_var("MARIADB_ROOT_PASSWORD", "test")
             .with_env_var("MARIADB_DATABASE", name)
             .with_env_var("MARIADB_USER", "worker")
-            .with_env_var("MARIADB_PASSWORD", "test")
+            .with_env_var("MARIADB_PASSWORD", "test");
+        if high_rate() {
+            image.with_cmd([
+                "mariadbd",
+                "--innodb-buffer-pool-size=1G",
+                "--innodb-log-file-size=1G",
+            ])
+        } else {
+            image
+        }
     }
     .start()
     .await
@@ -389,11 +471,16 @@ async fn capacity() {
     let port = container.get_host_port_ipv4(port.tcp()).await.unwrap();
     let url = format!("{prefix}@{host}:{port}/{name}");
     let db = Database::connect(&url).await;
-    db.prepare().await;
+    db.prepare(high_rate()).await;
     let mut workers = timeout(Duration::from_secs(60), crash_drill(&db, &url))
         .await
         .unwrap();
-    for (rate, seconds) in [(1_000, 60), (10_000, 5)] {
+    let phases: &[(usize, usize)] = if high_rate() {
+        &[(12_000, 60)]
+    } else {
+        &[(1_000, 60), (10_000, 5)]
+    };
+    for &(rate, seconds) in phases {
         timeout(Duration::from_secs(600), phase(&db, rate, seconds))
             .await
             .expect("queue failed to drain");
@@ -404,7 +491,13 @@ async fn capacity() {
     for worker in &mut workers {
         assert!(worker.0.wait().unwrap().success());
     }
-    assert_eq!(db.completed().await, 110_001);
+    assert_eq!(
+        db.completed().await,
+        1 + phases
+            .iter()
+            .map(|(rate, seconds)| (rate * seconds) as i64)
+            .sum::<i64>()
+    );
     assert_eq!(
         db.count("SELECT COUNT(*) FROM effects WHERE attempts <> 1")
             .await,

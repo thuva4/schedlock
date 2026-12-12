@@ -989,6 +989,38 @@ pub async fn handler_admission(store: Arc<dyn ClusterStore>) {
     let route = Route::new("handler-admission", 0, 1).unwrap();
     store.declare_queue(&route, 0).await.unwrap();
     let due = Utc::now() - Duration::from_secs(60);
+    if store.supports_handler_batches() {
+        // One transaction can fill unrestricted slots without reserving a
+        // lease or recording history for the excess limited occurrence.
+        let mut worker = Worker::new("batch", route.clone()).unwrap();
+        worker.slots.insert("limited".into(), 1);
+        let jobs = ["limited", "limited", "healthy", "healthy"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| Trigger::once(name, due + Duration::from_secs(index as u64)))
+            .collect::<Vec<_>>();
+        let ids: Vec<_> = jobs.iter().map(|job| job.id).collect();
+        store.insert_batch(&route, jobs).await.unwrap();
+        let claims = store
+            .claim_for(&worker, 4, Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(
+            claims.iter().map(|c| c.job.id).collect::<Vec<_>>(),
+            [ids[0], ids[2], ids[3]]
+        );
+        assert!(store.history(ids[1], 0, 10).await.unwrap().is_empty());
+        for claim in claims {
+            store.complete_trigger(claim.lease).await.unwrap();
+        }
+        let next = store
+            .claim_for(&worker, 4, Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].job.id, ids[1]);
+        store.complete_trigger(next[0].lease).await.unwrap();
+    }
     let first = Trigger::once("limited", due).with_priority(Priority::Critical);
     let second =
         Trigger::once("limited", due + Duration::from_secs(1)).with_priority(Priority::Critical);

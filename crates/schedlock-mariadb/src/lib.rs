@@ -17,6 +17,11 @@ use std::{
 
 pub use sqlx;
 
+/// Optional SQL for a dedicated high-throughput database after migration 0008.
+/// Reduces index maintenance at the cost of slower administration queries.
+/// Apply separately during provisioning, before starting workers.
+pub const THROUGHPUT_PROFILE: &str = include_str!("../profiles/throughput.sql");
+
 /// Raw schema for deployments that manage their own migrations.
 pub const SCHEMA: &str = concat!(
     include_str!("../migrations/0001_triggers.sql"),
@@ -70,21 +75,21 @@ impl MariaDbStore {
     }
 
     /// Customize pool sizing and lifetime while keeping session timeouts.
+    /// Check writer status on connect and after at least one second idle.
+    /// A busy connection can encounter a read-only error on its next write.
     pub fn pool_options() -> MySqlPoolOptions {
         MySqlPoolOptions::new()
             .acquire_timeout(Duration::from_secs(5))
             .max_lifetime(Duration::from_secs(600))
             .idle_timeout(Duration::from_secs(120))
-            // Replace the pool ping with a writer check. False retires the socket.
+            // Check idle sessions here. A write error retires a busy demoted session.
             .test_before_acquire(false)
-            .before_acquire(|conn, _| {
+            .before_acquire(|conn, meta| {
                 Box::pin(async move {
-                    let read_only: i64 = sqlx::query_scalar(
-                        "SELECT CAST((@@global.read_only OR @@session.tx_read_only) AS SIGNED)",
-                    )
-                    .fetch_one(conn)
-                    .await?;
-                    Ok(read_only == 0)
+                    if meta.idle_for < Duration::from_secs(1) {
+                        return Ok(true);
+                    }
+                    is_writer(conn).await
                 })
             })
             .after_connect(|conn, _meta| {
@@ -96,11 +101,7 @@ impl MariaDbStore {
                     )
                     .execute(&mut *conn)
                     .await?;
-                    let read_only: i64 =
-                        sqlx::query_scalar("SELECT CAST(@@global.read_only AS SIGNED)")
-                            .fetch_one(&mut *conn)
-                            .await?;
-                    if read_only != 0 {
+                    if !is_writer(conn).await? {
                         return Err(sqlx::Error::Protocol("read-only scheduler endpoint".into()));
                     }
                     sqlx::query("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
@@ -173,14 +174,18 @@ impl MariaDbStore {
         Ok(())
     }
 
-    async fn queue_cap(&self, queue: &str) -> Result<i64> {
+    async fn queue_cap<'e>(
+        &self,
+        queue: &str,
+        conn: impl sqlx::Executor<'e, Database = sqlx::MySql>,
+    ) -> Result<i64> {
         if let Some(&cap) = self.queues.read().unwrap().get(queue) {
             return Ok(cap);
         }
         let declared =
             sqlx::query_scalar::<_, i64>("SELECT max_active FROM schedlock_queues WHERE name=?")
                 .bind(queue)
-                .fetch_optional(&self.pool)
+                .fetch_optional(conn)
                 .await
                 .map_err(db_error)?
                 .ok_or(SchedError::Invalid("unknown queue"))?;
@@ -190,6 +195,14 @@ impl MariaDbStore {
             .insert(queue.to_owned(), declared);
         Ok(declared)
     }
+}
+
+async fn is_writer(conn: &mut MySqlConnection) -> sqlx::Result<bool> {
+    let read_only: i64 =
+        sqlx::query_scalar("SELECT CAST((@@global.read_only OR @@session.tx_read_only) AS SIGNED)")
+            .fetch_one(conn)
+            .await?;
+    Ok(read_only == 0)
 }
 
 fn db_error(err: sqlx::Error) -> SchedError {
@@ -246,6 +259,24 @@ where
             Err(err) => return Err(err),
         }
     }
+}
+
+// Keep the checkout until the operation (including commit) has returned.
+// A demoted connection can still pass SQLx's ping on release.
+macro_rules! retry_write {
+    ($store:expr, |$conn:ident| $op:block) => {
+        retry_transient(|| async {
+            let mut session = $store.pool.acquire().await.map_err(db_error)?;
+            let $conn: &mut MySqlConnection = &mut session;
+            let result: Result<_> = (async $op).await;
+            if let Err(err) = &result
+                && matches!(err.diagnostic_code(), "1290" | "1792")
+            {
+                session.close_on_drop();
+            }
+            result
+        })
+    };
 }
 
 #[derive(sqlx::FromRow)]
@@ -315,9 +346,13 @@ async fn write_locked(conn: &mut MySqlConnection, row: &Record) -> Result<()> {
 
 #[async_trait]
 impl JobStore for MariaDbStore {
+    fn supports_handler_batches(&self) -> bool {
+        true
+    }
+
     async fn insert(&self, trigger: Trigger) -> Result<()> {
         let row = Record::pending(trigger)?;
-        retry_transient(|| async {
+        retry_write!(self, |conn| {
             if row.trigger.priority == Priority::Normal {
                 sqlx::query(
                     "INSERT INTO schedlock_triggers
@@ -327,7 +362,7 @@ impl JobStore for MariaDbStore {
                 .bind(Json(&row.trigger))
                 .bind(row.scheduled_at)
                 .bind(row.available_at)
-                .execute(&self.pool)
+                .execute(conn)
                 .await
                 .map_err(insert_error)?;
             } else {
@@ -340,7 +375,7 @@ impl JobStore for MariaDbStore {
                 .bind(row.scheduled_at)
                 .bind(row.available_at)
                 .bind(row.trigger.priority.rank())
-                .execute(&self.pool)
+                .execute(conn)
                 .await
                 .map_err(insert_error)?;
             }
@@ -378,34 +413,50 @@ impl JobStore for MariaDbStore {
         limit: u32,
         ttl: Duration,
     ) -> Result<Vec<(Claim, Option<TraceCarrier>)>> {
-        retry_transient(|| self.claim_for_once(worker, limit, ttl)).await
+        validate_claim(Utc::now(), ttl)?;
+        retry_write!(self, |conn| {
+            self.claim_for_once(conn, worker, limit, ttl).await
+        })
+        .await
     }
 
     async fn update(&self, lease: Lease, update: Update) -> Result<()> {
-        retry_transient(|| self.update_once(lease, update.clone())).await
+        retry_write!(self, |conn| {
+            self.update_once(conn, lease, update.clone()).await
+        })
+        .await
     }
 
     async fn complete_batch(&self, leases: &[Lease]) -> Result<Vec<Result<()>>> {
-        retry_transient(|| self.complete_batch_once(leases)).await
+        if leases.is_empty() {
+            return Ok(Vec::new());
+        }
+        if leases.len() > 512 {
+            return Err(SchedError::Invalid("batch exceeds 512 leases"));
+        }
+        retry_write!(self, |conn| {
+            self.complete_batch_once(conn, leases).await
+        })
+        .await
     }
 }
 
 impl MariaDbStore {
     async fn claim_for_once(
         &self,
+        conn: &mut MySqlConnection,
         worker: &Worker,
         limit: u32,
         ttl: Duration,
     ) -> Result<Vec<(Claim, Option<TraceCarrier>)>> {
         let route = &worker.route;
-        validate_claim(Utc::now(), ttl)?;
-        let cap = self.queue_cap(route.queue()).await?;
+        let cap = self.queue_cap(route.queue(), &mut *conn).await?;
         if cap > 0 {
             let active: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM schedlock_triggers WHERE queue_name=? AND locked_until > UTC_TIMESTAMP(6)",
             )
             .bind(route.queue())
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *conn)
             .await
             .map_err(db_error)?;
             if active >= cap {
@@ -413,7 +464,6 @@ impl MariaDbStore {
             }
         }
         // Range scans at REPEATABLE READ can gap-lock concurrent inserts.
-        let mut conn = self.pool.acquire().await.map_err(db_error)?;
         if !self.session_read_committed {
             sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 .execute(&mut *conn)
@@ -449,47 +499,38 @@ impl MariaDbStore {
                 return Err(SchedError::LeaseLost);
             }
         }
-        // Equality on every index key before due_at bounds each probe.
-        // Lock only the remaining capacity, including after skipping busy rows.
+        // IN gives InnoDB four bounded index ranges in one ordered scan.
+        // Omitting it can scan future work ahead of a lower priority.
         let query = if route.revision() == 1 {
             "SELECT *, UTC_TIMESTAMP(6) AS _now FROM schedlock_triggers FORCE INDEX (schedlock_revision)
              WHERE queue_name=? AND partition_id=? AND min_revision=?
-               AND priority=? AND due_at<=UTC_TIMESTAMP(6)
+               AND priority IN (0,1,2,3) AND due_at<=UTC_TIMESTAMP(6)
                AND (? IS NULL OR handler_name IS NULL OR NOT JSON_CONTAINS(?,JSON_QUOTE(CONVERT(handler_name USING utf8mb4))))
-             ORDER BY due_at,id LIMIT ? FOR UPDATE SKIP LOCKED"
+             ORDER BY priority,due_at,id LIMIT ? FOR UPDATE SKIP LOCKED"
         } else {
             "SELECT *, UTC_TIMESTAMP(6) AS _now FROM schedlock_triggers FORCE INDEX (schedlock_due)
              WHERE queue_name=? AND partition_id=? AND min_revision<=?
-               AND priority=? AND due_at<=UTC_TIMESTAMP(6)
+               AND priority IN (0,1,2,3) AND due_at<=UTC_TIMESTAMP(6)
                AND (? IS NULL OR handler_name IS NULL OR NOT JSON_CONTAINS(?,JSON_QUOTE(CONVERT(handler_name USING utf8mb4))))
-             ORDER BY due_at,id LIMIT ? FOR UPDATE SKIP LOCKED"
+             ORDER BY priority,due_at,id LIMIT ? FOR UPDATE SKIP LOCKED"
         };
         let excluded =
             (!worker.excluded_handlers().is_empty()).then(|| Json(worker.excluded_handlers()));
-        let mut rows = Vec::new();
-        for rank in 0_i16..4 {
-            let remaining = limit - rows.len() as u32;
-            if remaining == 0 {
-                break;
-            }
-            rows.extend(
-                sqlx::query(query)
-                    .bind(route.queue())
-                    .bind(i32::from(route.partition()))
-                    .bind(i32::from(route.revision()))
-                    .bind(rank)
-                    .bind(excluded.as_ref())
-                    .bind(excluded.as_ref())
-                    .bind(i64::from(remaining))
-                    .fetch_all(&mut *tx)
-                    .await
-                    .map_err(db_error)?,
-            );
-        }
+        let rows = sqlx::query(query)
+            .bind(route.queue())
+            .bind(i32::from(route.partition()))
+            .bind(i32::from(route.revision()))
+            .bind(excluded.as_ref())
+            .bind(excluded.as_ref())
+            .bind(i64::from(limit))
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_error)?;
         if rows.is_empty() {
             tx.rollback().await.map_err(db_error)?;
             return Ok(Vec::new());
         }
+        let mut admit = worker.handler_admission();
         let mut claims = Vec::with_capacity(rows.len());
         let mut changes = Vec::with_capacity(rows.len());
         for raw in rows {
@@ -507,6 +548,9 @@ impl MariaDbStore {
                 });
             let event = match decoded {
                 Ok((row, claim, event)) => {
+                    if claim.is_some() && !admit(&row.trigger.handler) {
+                        continue;
+                    }
                     claims.extend(claim.map(|c| (c, row.trigger.trace_context())));
                     changes.push((LeaseState::from(row), event));
                     continue;
@@ -539,15 +583,20 @@ impl MariaDbStore {
         Ok(claims)
     }
 
-    async fn update_once(&self, lease: Lease, update: Update) -> Result<()> {
+    async fn update_once(
+        &self,
+        conn: &mut MySqlConnection,
+        lease: Lease,
+        update: Update,
+    ) -> Result<()> {
         if matches!(update, Update::Complete) {
             return self
-                .complete_batch_once(&[lease])
+                .complete_batch_once(conn, &[lease])
                 .await?
                 .pop()
                 .ok_or(SchedError::LeaseLost)?;
         }
-        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let mut tx = conn.begin().await.map_err(db_error)?;
         let key = lease.id.to_string();
         if let Update::Renew(ttl) = update {
             // Lock first. Sample database time after any waits, including cap admission.
@@ -555,8 +604,7 @@ impl MariaDbStore {
                 "SELECT CONVERT(queue_name USING utf8mb4) FROM schedlock_triggers WHERE id=? AND state='Running' AND lease_id=? FOR UPDATE")
                 .bind(&key).bind(lease.token.to_string()).fetch_optional(&mut *tx).await.map_err(db_error)?
                 .ok_or(SchedError::LeaseLost)?;
-            let unlimited = self.queues.read().unwrap().get(&queue) == Some(&0);
-            if !unlimited {
+            if self.queue_cap(&queue, &mut *tx).await? > 0 {
                 Self::lock_queue(&mut tx, &queue).await?;
             }
             let at: Timestamp = sqlx::query_scalar("SELECT UTC_TIMESTAMP(6)")
@@ -592,14 +640,12 @@ impl MariaDbStore {
         tx.commit().await.map_err(db_error)
     }
 
-    async fn complete_batch_once(&self, leases: &[Lease]) -> Result<Vec<Result<()>>> {
-        if leases.is_empty() {
-            return Ok(Vec::new());
-        }
-        if leases.len() > 512 {
-            return Err(SchedError::Invalid("batch exceeds 512 leases"));
-        }
-        let mut tx = self.pool.begin().await.map_err(db_error)?;
+    async fn complete_batch_once(
+        &self,
+        conn: &mut MySqlConnection,
+        leases: &[Lease],
+    ) -> Result<Vec<Result<()>>> {
+        let mut tx = conn.begin().await.map_err(db_error)?;
         let mut select = sqlx::QueryBuilder::<sqlx::MySql>::new(
             "SELECT id, state, scheduled_at, available_at, resume_at, lease_id, locked_until, retries, last_error FROM schedlock_triggers WHERE id IN (",
         );
@@ -701,7 +747,10 @@ impl AdminStore for MariaDbStore {
     }
 
     async fn administer(&self, id: Uuid, command: Command) -> Result<()> {
-        retry_transient(|| self.administer_once(id, command.clone())).await
+        retry_write!(self, |conn| {
+            self.administer_once(conn, id, command.clone()).await
+        })
+        .await
     }
 
     async fn list(
@@ -759,8 +808,7 @@ impl AdminStore for MariaDbStore {
     }
 
     async fn purge_completed_before(&self, before: Timestamp) -> Result<u64> {
-        retry_transient(|| async {
-            let mut conn = self.pool.acquire().await.map_err(db_error)?;
+        retry_write!(self, |conn| {
             sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 .execute(&mut *conn)
                 .await
@@ -801,8 +849,7 @@ impl AdminStore for MariaDbStore {
     }
 
     async fn prune_history(&self, before: Timestamp) -> Result<u64> {
-        retry_transient(|| async {
-            let mut conn = self.pool.acquire().await.map_err(db_error)?;
+        retry_write!(self, |conn| {
             sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 .execute(&mut *conn)
                 .await
@@ -823,8 +870,13 @@ impl AdminStore for MariaDbStore {
 }
 
 impl MariaDbStore {
-    async fn administer_once(&self, id: Uuid, command: Command) -> Result<()> {
-        let mut tx = self.pool.begin().await.map_err(db_error)?;
+    async fn administer_once(
+        &self,
+        conn: &mut MySqlConnection,
+        id: Uuid,
+        command: Command,
+    ) -> Result<()> {
+        let mut tx = conn.begin().await.map_err(db_error)?;
         let key = id.to_string();
         let raw = sqlx::query("SELECT * FROM schedlock_triggers WHERE id = ? FOR UPDATE")
             .bind(&key)
@@ -927,6 +979,26 @@ fn push_case_opt<'a, T>(
     write.push(" END");
 }
 
+async fn update_ids(
+    conn: &mut MySqlConnection,
+    mut write: sqlx::QueryBuilder<'_, sqlx::MySql>,
+    batch: &[(LeaseState, Event)],
+) -> Result<()> {
+    write.push(" WHERE id IN (");
+    let mut ids = write.separated(",");
+    for (row, _) in batch {
+        ids.push_bind(row.id.to_string());
+    }
+    write
+        .push(")")
+        .build()
+        .persistent(false)
+        .execute(conn)
+        .await
+        .map_err(db_error)?;
+    Ok(())
+}
+
 // Only called for rows already held FOR UPDATE in this transaction.
 async fn write_batch(
     conn: &mut MySqlConnection,
@@ -958,6 +1030,42 @@ async fn write_batch(
             .execute(&mut *conn)
             .await
             .map_err(db_error)?;
+        } else if owner.is_none() && batch.iter().all(|(r, _)| r.state == State::Completed) {
+            // Final occurrences share a completion time. Keep their original
+            // schedule, retry count and diagnostic without rewriting them.
+            let mut write = sqlx::QueryBuilder::<sqlx::MySql>::new(
+                "UPDATE schedlock_triggers SET state='Completed', lease_id=NULL,
+                 locked_until=NULL, lease_owner=NULL, completed_at=",
+            );
+            write.push_bind(batch[0].1.at);
+            update_ids(conn, write, batch).await?;
+        } else if owner.is_some()
+            && batch.iter().all(|(r, _)| {
+                r.state == State::Running
+                    && r.resume_at.is_none()
+                    && r.locked_until == batch[0].0.locked_until
+            })
+        {
+            // Only the token differs across these leases. Avoid constructing
+            // a separate CASE expression for every unchanged column.
+            let mut write = sqlx::QueryBuilder::<sqlx::MySql>::new(
+                "UPDATE schedlock_triggers SET state='Running', resume_at=NULL,
+                 completed_at=NULL, lease_owner=",
+            );
+            write
+                .push_bind(owner)
+                .push(", locked_until=")
+                .push_bind(batch[0].0.locked_until);
+            write.push(", lease_id=CASE id");
+            for (row, _) in batch {
+                write
+                    .push(" WHEN ")
+                    .push_bind(row.id.to_string())
+                    .push(" THEN ")
+                    .push_bind(row.lease_id.map(|token| token.to_string()));
+            }
+            write.push(" END");
+            update_ids(conn, write, batch).await?;
         } else {
             let ids: Vec<String> = batch.iter().map(|(r, _)| r.id.to_string()).collect();
             let lease_ids: Vec<Option<String>> = batch
@@ -1049,18 +1157,7 @@ async fn write_batch(
                     )
                 }),
             );
-            write.push(" WHERE id IN (");
-            let mut sep = write.separated(",");
-            for id in &ids {
-                sep.push_bind(id.clone());
-            }
-            write.push(")");
-            write
-                .build()
-                .persistent(false)
-                .execute(&mut *conn)
-                .await
-                .map_err(db_error)?;
+            update_ids(conn, write, batch).await?;
         }
         if history {
             let mut log = sqlx::QueryBuilder::<sqlx::MySql>::new(
@@ -1160,14 +1257,20 @@ impl ClusterStore for MariaDbStore {
     }
 
     async fn declare_queue(&self, route: &Route, max_active: u32) -> Result<()> {
-        sqlx::query("INSERT INTO schedlock_queues(name,max_active) VALUES (?,?) ON DUPLICATE KEY UPDATE name=name")
-            .bind(route.queue()).bind(i64::from(max_active)).execute(&self.pool).await.map_err(db_error)?;
-        let actual: i64 =
-            sqlx::query_scalar("SELECT max_active FROM schedlock_queues WHERE name=?")
+        let actual: i64 = retry_write!(self, |conn| {
+            sqlx::query("INSERT INTO schedlock_queues(name,max_active) VALUES (?,?) ON DUPLICATE KEY UPDATE name=name")
                 .bind(route.queue())
-                .fetch_one(&self.pool)
+                .bind(i64::from(max_active))
+                .execute(&mut *conn)
                 .await
                 .map_err(db_error)?;
+
+            sqlx::query_scalar("SELECT max_active FROM schedlock_queues WHERE name=?")
+                .bind(route.queue())
+                .fetch_one(conn)
+                .await
+                .map_err(db_error)
+        }).await?;
         if actual != i64::from(max_active) {
             return Err(SchedError::Invalid("queue policy mismatch"));
         }
@@ -1195,8 +1298,8 @@ impl ClusterStore for MariaDbStore {
         {
             return Uuid::parse_str(&id).map_err(SchedError::store);
         }
-        retry_transient(|| async {
-            let mut tx = self.pool.begin().await.map_err(db_error)?;
+        retry_write!(self, |conn| {
+            let mut tx = conn.begin().await.map_err(db_error)?;
             sqlx::query("INSERT INTO schedlock_triggers
                  (id,definition,state,scheduled_at,available_at,queue_name,partition_id,min_revision,registration,priority)
                  VALUES (?,?,'Pending',?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE id=id")
@@ -1222,8 +1325,8 @@ impl ClusterStore for MariaDbStore {
             .into_iter()
             .map(Record::pending)
             .collect::<Result<Vec<_>>>()?;
-        retry_transient(|| async {
-            let mut tx = self.pool.begin().await.map_err(db_error)?;
+        retry_write!(self, |conn| {
+            let mut tx = conn.begin().await.map_err(db_error)?;
             insert_rows(&mut tx, route, &rows).await?;
             tx.commit().await.map_err(db_error)
         })
@@ -1281,12 +1384,14 @@ async fn insert_rows(conn: &mut MySqlConnection, route: &Route, rows: &[Record])
 #[async_trait]
 impl OutboxStore for MariaDbStore {
     async fn validate_destination(&self, destination: &Route) -> Result<()> {
-        self.queue_cap(destination.queue()).await.map(|_| ())
+        self.queue_cap(destination.queue(), &self.pool)
+            .await
+            .map(|_| ())
     }
 
     async fn dispatch(&self, lease: Lease, destination: &Route) -> Result<Uuid> {
-        retry_transient(|| async {
-            let mut tx = self.pool.begin().await.map_err(db_error)?;
+        retry_write!(self, |conn| {
+            let mut tx = conn.begin().await.map_err(db_error)?;
             let key = lease.id.to_string();
             let raw = sqlx::query("SELECT * FROM schedlock_triggers WHERE id=? FOR UPDATE")
                 .bind(&key)
@@ -1333,15 +1438,18 @@ impl PartitionStore for MariaDbStore {
         }
         let ttl_us = i64::try_from(ttl.as_micros())
             .map_err(|_| SchedError::Invalid("duration too large"))?;
-        retry_transient(|| async {
-            let mut tx = self.pool.begin().await.map_err(db_error)?;
+        retry_write!(self, |conn| {
+            let mut tx = conn.begin().await.map_err(db_error)?;
             Self::lock_queue(&mut tx,queue).await?;
             let at: Timestamp = sqlx::query_scalar("SELECT UTC_TIMESTAMP(6)").fetch_one(&mut *tx).await.map_err(db_error)?;
             validate_claim(at, ttl)?;
             let expiry = at + chrono::TimeDelta::microseconds(ttl_us);
+            // The queue mutex serializes rebalances. Shared locks fence
+            // releases while allowing claims on other owners' partitions.
+            // Only the following DELETE and upsert need exclusive locks.
             let rows = sqlx::query_as::<_, (i32, String, String, Timestamp)>(
                 "SELECT partition_id, owner, lease_token, locked_until
-                 FROM schedlock_partitions WHERE queue_name=? FOR UPDATE",
+                 FROM schedlock_partitions WHERE queue_name=? LOCK IN SHARE MODE",
             )
             .bind(queue)
             .fetch_all(&mut *tx)
@@ -1407,11 +1515,11 @@ impl PartitionStore for MariaDbStore {
     }
 
     async fn release_partitions(&self, queue: &str, owner: &str) -> Result<()> {
-        retry_transient(|| async {
+        retry_write!(self, |conn| {
             sqlx::query("DELETE FROM schedlock_partitions WHERE queue_name=? AND owner=?")
                 .bind(queue)
                 .bind(owner)
-                .execute(&self.pool)
+                .execute(conn)
                 .await
                 .map_err(db_error)?;
             Ok(())
