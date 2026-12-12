@@ -399,7 +399,7 @@ WHERE control = 'Active' AND state IN ('Pending', 'Failed', 'DeadLetter')
 GROUP BY state;
 ```
 
-Enable the facade's `opentelemetry` feature and install an OpenTelemetry 0.31
+Enable the facade's `opentelemetry` feature and install an OpenTelemetry 0.33
 global tracer provider in the application before starting a scheduler.
 Configure the exporter there. Call `Trigger::with_current_trace()` while the
 producer span is active to persist W3C traceparent and tracestate. The built-in

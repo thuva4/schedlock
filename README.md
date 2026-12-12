@@ -88,7 +88,7 @@ flowchart LR
 | Default (no features) | `MemoryStore` | In-process (tests & local jobs) | — |
 | `postgres` | `PostgresStore` | PostgreSQL 14+ | `postgres://schedlock:schedlock@localhost:5432/schedlock` |
 | `mariadb` | `MariaDbStore` | MariaDB 10.6+ with InnoDB | `mysql://schedlock:schedlock@localhost:3306/schedlock` |
-| `opentelemetry` | `schedlock.execute` spans & trace propagation | OpenTelemetry 0.31 | — |
+| `opentelemetry` | `schedlock.execute` spans & trace propagation | OpenTelemetry 0.33 | — |
 
 ## Quickstart
 

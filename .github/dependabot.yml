@@ -18,6 +18,9 @@ updates:
       day: monday
     open-pull-requests-limit: 5
     groups:
+      opentelemetry:
+        patterns:
+          - 'opentelemetry*'
       rust-dependencies:
         update-types:
           - minor
