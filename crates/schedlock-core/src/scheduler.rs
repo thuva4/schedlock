@@ -330,8 +330,8 @@ impl Scheduler {
         self
     }
 
-    /// Limit a handler before claiming work. Gated schedulers admit one job per
-    /// poll. Use separate queues for independent capacity. Zero spacing allows bursts.
+    /// Limit a handler before claiming work. Built-in stores admit a batch
+    /// within the available handler slots. Zero spacing allows bursts.
     /// The breaker pauses new starts after consecutive transient failures.
     /// # Errors
     /// Rejects invalid concurrency, cooldown or time arithmetic.
@@ -549,17 +549,23 @@ impl Scheduler {
                     } else {
                         &self.worker
                     };
-                    // One poller per scheduler makes local admission serial. Recheck
-                    // gates after each claim so a batch cannot overbook a permit.
+                    // Only this poller reserves slots. Existing attempts can free
+                    // more slots during a claim, but cannot consume the snapshot.
                     let mut filtered;
                     let (worker, limit) = if self.gates.is_empty() || self.outbox.is_some() {
                         (worker, free.min(512))
                     } else {
                         filtered = worker.clone();
+                        let limit = if self.store.supports_handler_batches() { free.min(512) } else { 1 };
                         for (name, gate) in &self.gates {
-                            if !gate.available() { filtered.excluded.push(name.clone()); }
+                            let slots = gate.available_slots();
+                            if slots == 0 {
+                                filtered.excluded.push(name.clone());
+                            } else if slots < limit as usize {
+                                filtered.slots.insert(name.clone(), slots);
+                            }
                         }
-                        (&filtered, 1)
+                        (&filtered, limit)
                     };
                     let started = Instant::now();
                     let batch = tokio::time::timeout(
@@ -793,9 +799,17 @@ struct GateState {
 }
 
 impl HandlerGate {
-    fn available(&self) -> bool {
+    fn available_slots(&self) -> usize {
         let state = self.state.lock().unwrap();
-        state.active < self.concurrency && !state.starting && state.next <= Instant::now()
+        if state.starting || state.next > Instant::now() {
+            return 0;
+        }
+        let free = self.concurrency - state.active;
+        if self.spacing.is_zero() {
+            free
+        } else {
+            free.min(1)
+        }
     }
 
     // A failure from another job may open the breaker while this claim is

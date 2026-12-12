@@ -1,6 +1,7 @@
 //! Coordination uses the store's transactions. Every replica can claim work.
 use crate::*;
 use async_trait::async_trait;
+use std::collections::HashMap;
 use std::sync::{
     Arc,
     atomic::{AtomicU8, Ordering},
@@ -92,6 +93,7 @@ pub struct Worker {
     name: String,
     partition_token: Option<Uuid>,
     pub(crate) excluded: Vec<String>,
+    pub(crate) slots: HashMap<String, usize>,
 }
 
 impl Default for Worker {
@@ -101,6 +103,7 @@ impl Default for Worker {
             name: Uuid::new_v4().to_string(),
             partition_token: None,
             excluded: Vec::new(),
+            slots: HashMap::new(),
         }
     }
 }
@@ -114,6 +117,7 @@ impl Worker {
             name: name.into(),
             partition_token: None,
             excluded: Vec::new(),
+            slots: HashMap::new(),
             route,
         })
     }
@@ -129,6 +133,21 @@ impl Worker {
     /// Custom stores that implement claim_with_context must skip them before leasing.
     pub fn excluded_handlers(&self) -> &[String] {
         &self.excluded
+    }
+
+    /// Create a fresh admission check for one claim attempt. Call it once per
+    /// candidate in priority order, before persisting a lease. Leave rejected
+    /// candidates unchanged. Start over on transaction retry.
+    pub fn handler_admission(&self) -> impl FnMut(&str) -> bool {
+        let mut slots = self.slots.clone();
+        move |name| match slots.get_mut(name) {
+            None => true,
+            Some(0) => false,
+            Some(n) => {
+                *n -= 1;
+                true
+            }
+        }
     }
 
     pub fn partition_token(&self) -> Option<Uuid> {

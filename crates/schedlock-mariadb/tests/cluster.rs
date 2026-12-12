@@ -43,33 +43,47 @@ async fn cluster() {
         .await
         .is_err()
     );
-    // Keep the TCP connection alive but demote the pooled session. The next
-    // checkout must discard it, even though a simple ping would still work.
+    let mut original = sqlx::migrate!();
+    original.migrations.to_mut().truncate(1);
+    original.run(&pool).await.unwrap();
+    let due = Utc::now() - chrono::Duration::minutes(1);
     let check = MariaDbStore::pool_options()
         .max_connections(1)
         .connect(&url)
         .await
         .unwrap();
-    let mut session = check.acquire().await.unwrap();
-    let old_id: i64 = sqlx::query_scalar("SELECT CAST(CONNECTION_ID() AS SIGNED)")
-        .fetch_one(&mut *session)
-        .await
-        .unwrap();
-    sqlx::query("SET SESSION tx_read_only = 1")
-        .execute(&mut *session)
-        .await
-        .unwrap();
-    drop(session);
-    let replacement: i64 = sqlx::query_scalar("SELECT CAST(CONNECTION_ID() AS SIGNED)")
-        .fetch_one(&check)
-        .await
-        .unwrap();
-    assert_ne!(old_id, replacement);
+    for idle in [true, false] {
+        let mut session = check.acquire().await.unwrap();
+        let old_id: i64 = sqlx::query_scalar("SELECT CAST(CONNECTION_ID() AS SIGNED)")
+            .fetch_one(&mut *session)
+            .await
+            .unwrap();
+        sqlx::query("SET SESSION tx_read_only = 1")
+            .execute(&mut *session)
+            .await
+            .unwrap();
+        session.return_to_pool().await;
+        if idle {
+            // The checkout probe evicts an idle read-only session.
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        } else {
+            // An immediate checkout skips the probe. The failed write must
+            // retire the demoted session before the next checkout.
+            let err = MariaDbStore::new(check.clone())
+                .insert(Trigger::once("demoted", due))
+                .await
+                .unwrap_err();
+            assert_eq!(err.diagnostic_code(), "1792");
+            assert!(err.is_retryable());
+        }
+        let replacement: i64 = sqlx::query_scalar("SELECT CAST(CONNECTION_ID() AS SIGNED)")
+            .fetch_one(&check)
+            .await
+            .unwrap();
+        assert_ne!(old_id, replacement);
+    }
     check.close().await;
-    let mut original = sqlx::migrate!();
-    original.migrations.to_mut().truncate(1);
-    original.run(&pool).await.unwrap();
-    let due = Utc::now() - chrono::Duration::minutes(1);
+
     let old = Trigger::once("legacy", due).payload("legacy");
     let legacy_id = old.id;
     store.insert(old).await.unwrap();
@@ -195,6 +209,44 @@ async fn cluster() {
             .unwrap();
         store.complete_trigger(lease).await.unwrap();
     }
+    {
+        // A shared lock allows InnoDB's FK check on renewal but blocks an
+        // unnecessary exclusive queue lock. A cache miss must also work with
+        // only the connection already held by the renewal transaction.
+        let route = Route::new("uncached", 0, 1).unwrap();
+        store.declare_queue(&route, 0).await.unwrap();
+        store
+            .insert_batch(&route, vec![Trigger::once("probe", due)])
+            .await
+            .unwrap();
+        let worker = Worker::new("uncached-test", route).unwrap();
+        let lease = store
+            .claim_for(&worker, 1, Duration::from_secs(30))
+            .await
+            .unwrap()[0]
+            .lease;
+        let single = MariaDbStore::pool_options()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        let fresh = MariaDbStore::new(single.clone());
+        let mut lock = pool.begin().await.unwrap();
+        sqlx::query("SELECT name FROM schedlock_queues WHERE name='uncached' LOCK IN SHARE MODE")
+            .fetch_one(&mut *lock)
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            fresh.extend_lease(lease, Duration::from_secs(60)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        lock.rollback().await.unwrap();
+        store.complete_trigger(lease).await.unwrap();
+        single.close().await;
+    }
     // A locked critical job and future high jobs must not hide eligible work.
     let route = Route::new("rank-probe", 1, 2).unwrap();
     store.declare_queue(&route, 0).await.unwrap();
@@ -242,6 +294,39 @@ async fn cluster() {
     conformance::handler_errors(store.clone()).await;
     conformance::outbox(store.clone()).await;
     conformance::routing(store.clone()).await;
+    // A claim on partition 0 must not stall a rebalance that only takes
+    // partition 1. Keep the assignment locked as a live claimant would.
+    let ttl = Duration::from_secs(30);
+    let held = store
+        .acquire_partitions("rank-probe", "pod-a", 2, 1, ttl)
+        .await
+        .unwrap();
+    assert_eq!(held[0].partition, 0);
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT partition_id FROM schedlock_partitions
+                 WHERE queue_name='rank-probe' AND partition_id=0 LOCK IN SHARE MODE",
+    )
+    .fetch_one(&mut *lock)
+    .await
+    .unwrap();
+    let next = tokio::time::timeout(
+        Duration::from_secs(2),
+        store.acquire_partitions("rank-probe", "pod-b", 2, 1, ttl),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(next[0].partition, 1);
+    lock.rollback().await.unwrap();
+    store
+        .release_partitions("rank-probe", "pod-a")
+        .await
+        .unwrap();
+    store
+        .release_partitions("rank-probe", "pod-b")
+        .await
+        .unwrap();
     conformance::partitions_and_priority(store.clone()).await;
     conformance::retention(store.clone()).await;
     conformance::administration(store.clone()).await;

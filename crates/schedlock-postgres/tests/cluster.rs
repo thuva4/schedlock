@@ -40,33 +40,47 @@ async fn cluster() {
         .await
         .is_err()
     );
-    // Keep the TCP connection alive but demote the pooled session. The next
-    // checkout must discard it, even though a simple ping would still work.
+    let mut original = sqlx::migrate!();
+    original.migrations.to_mut().truncate(1);
+    original.run(&pool).await.unwrap();
+    let due = Utc::now() - chrono::Duration::minutes(1);
     let check = PostgresStore::pool_options()
         .max_connections(1)
         .connect(&url)
         .await
         .unwrap();
-    let mut session = check.acquire().await.unwrap();
-    let old_id: i64 = sqlx::query_scalar("SELECT pg_backend_pid()::bigint")
-        .fetch_one(&mut *session)
-        .await
-        .unwrap();
-    sqlx::query("SET default_transaction_read_only = on")
-        .execute(&mut *session)
-        .await
-        .unwrap();
-    drop(session);
-    let replacement: i64 = sqlx::query_scalar("SELECT pg_backend_pid()::bigint")
-        .fetch_one(&check)
-        .await
-        .unwrap();
-    assert_ne!(old_id, replacement);
+    for idle in [true, false] {
+        let mut session = check.acquire().await.unwrap();
+        let old_id: i64 = sqlx::query_scalar("SELECT pg_backend_pid()::bigint")
+            .fetch_one(&mut *session)
+            .await
+            .unwrap();
+        sqlx::query("SET default_transaction_read_only = on")
+            .execute(&mut *session)
+            .await
+            .unwrap();
+        session.return_to_pool().await;
+        if idle {
+            // The checkout probe evicts an idle read-only session.
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        } else {
+            // An immediate checkout skips the probe. The failed write must
+            // retire the demoted session before the next checkout.
+            let err = PostgresStore::new(check.clone())
+                .insert(Trigger::once("demoted", due))
+                .await
+                .unwrap_err();
+            assert_eq!(err.diagnostic_code(), "25006");
+            assert!(err.is_retryable());
+        }
+        let replacement: i64 = sqlx::query_scalar("SELECT pg_backend_pid()::bigint")
+            .fetch_one(&check)
+            .await
+            .unwrap();
+        assert_ne!(old_id, replacement);
+    }
     check.close().await;
-    let mut original = sqlx::migrate!();
-    original.migrations.to_mut().truncate(1);
-    original.run(&pool).await.unwrap();
-    let due = Utc::now() - chrono::Duration::minutes(1);
+
     let old = Trigger::once("legacy", due).payload("legacy");
     let legacy_id = old.id;
     store.insert(old).await.unwrap();
@@ -163,9 +177,11 @@ async fn cluster() {
         .with_priority(Priority::High);
     let normal = Trigger::once("probe", due);
     let low = Trigger::once("probe", due).with_priority(Priority::Low);
+    let extra = Trigger::once("probe", due + Duration::from_secs(1)).with_priority(Priority::Low);
+    let extra_id = extra.id;
     let ids = [critical.id, high.id, normal.id, low.id];
     store
-        .insert_batch(&route, vec![low, normal, critical, high])
+        .insert_batch(&route, vec![extra, low, normal, critical, high])
         .await
         .unwrap();
     let mut lock = pool.begin().await.unwrap();
@@ -175,15 +191,41 @@ async fn cluster() {
         .await
         .unwrap();
     let worker = Worker::new("probe", route.clone()).unwrap();
-    let claimed = store
-        .claim_for(&worker, 2, Duration::from_secs(30))
+    // Pause the claim at its history insert, after all priority probes.
+    // The second low-priority row must still be available to another worker.
+    sqlx::query("LOCK TABLE schedlock_history IN SHARE MODE")
+        .execute(&mut *lock)
         .await
         .unwrap();
+    let pending = store.clone();
+    let claim =
+        tokio::spawn(async move { pending.claim_for(&worker, 2, Duration::from_secs(30)).await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pg_locks
+             WHERE relation='schedlock_history'::regclass AND NOT granted)",
+        )
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    sqlx::query("SELECT id FROM schedlock_triggers WHERE id=$1 FOR UPDATE NOWAIT")
+        .bind(extra_id.to_string())
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap();
+    lock.rollback().await.unwrap();
+    let claimed = claim.await.unwrap().unwrap();
     assert_eq!(
         claimed.iter().map(|c| c.job.id).collect::<Vec<_>>(),
         ids[2..]
     );
-    lock.rollback().await.unwrap();
+    store.administer(extra_id, Command::Cancel).await.unwrap();
     store
         .update(claimed[0].lease, Update::Permanent("test".into()))
         .await
@@ -198,10 +240,82 @@ async fn cluster() {
         store.administer(*id, Command::Cancel).await.unwrap();
     }
     store.administer(ids[2], Command::Discard).await.unwrap();
+    // One session pool can serve partition listeners independently of the
+    // producer pool. A wakeup must not trigger a poll in a sibling partition.
+    let publisher = store.as_ref().clone().with_partition_notifications();
+    let listeners = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .unwrap();
+    let held = (
+        listeners.acquire().await.unwrap(),
+        listeners.acquire().await.unwrap(),
+    );
+    let sessions = PostgresStore::new(listeners.clone());
+    let other = Route::new(route.queue(), 2, 2).unwrap();
+    let target = sessions.partition_wakeup(&route);
+    let sibling = sessions.partition_wakeup(&other);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Register both waiters before allowing either listener to connect.
+        tokio::join!(biased; target.notified(), sibling.notified(), async { drop(held) });
+        let job = Trigger::once("wake", due);
+        let id = job.id;
+        let notify = async {
+            publisher.insert_batch(&route, vec![job]).await.unwrap();
+        };
+        let receive = async {
+            tokio::join!(biased; target.notified(), notify);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        tokio::select! {
+            biased;
+            _ = sibling.notified() => panic!("woke the wrong partition"),
+            _ = receive => {}
+        }
+        store.administer(id, Command::Cancel).await.unwrap();
+    })
+    .await
+    .unwrap();
+    drop((target, sibling));
+    listeners.close().await;
     conformance::handler_admission(store.clone()).await;
     conformance::handler_errors(store.clone()).await;
     conformance::outbox(store.clone()).await;
     conformance::routing(store.clone()).await;
+    // A claim on partition 0 must not stall a rebalance that only takes
+    // partition 1. Keep the assignment locked as a live claimant would.
+    let ttl = Duration::from_secs(30);
+    let held = store
+        .acquire_partitions("rank-probe", "pod-a", 2, 1, ttl)
+        .await
+        .unwrap();
+    assert_eq!(held[0].partition, 0);
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT partition_id FROM schedlock_partitions
+                 WHERE queue_name='rank-probe' AND partition_id=0 FOR SHARE",
+    )
+    .fetch_one(&mut *lock)
+    .await
+    .unwrap();
+    let next = tokio::time::timeout(
+        Duration::from_secs(2),
+        store.acquire_partitions("rank-probe", "pod-b", 2, 1, ttl),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(next[0].partition, 1);
+    lock.rollback().await.unwrap();
+    store
+        .release_partitions("rank-probe", "pod-a")
+        .await
+        .unwrap();
+    store
+        .release_partitions("rank-probe", "pod-b")
+        .await
+        .unwrap();
     conformance::partitions_and_priority(store.clone()).await;
     conformance::retention(store.clone()).await;
     conformance::administration(store.clone()).await;

@@ -177,8 +177,9 @@ To limit a dependency on each replica, call
 `scheduler.limit_handler("parse", 4, Duration::from_millis(20), Some((5, Duration::from_secs(10))))?`.
 This allows four concurrent calls, spaces starts by 20 ms and pauses new calls
 for 10 seconds after five consecutive transient failures. The built-in stores
-skip throttled handlers before claiming jobs. A gated scheduler claims one job
-per poll. Use separate queues for independent capacity and batched throughput.
+skip throttled handlers and limit each batch to the available slots for
+each handler. Other handlers can share the batch. Use separate queues if
+a large throttled backlog slows scans.
 
 ## Delivery and recovery
 
@@ -231,12 +232,22 @@ Run the [administration example](crates/schedlock/examples/operations.rs).
 cargo run -p schedlock --example operations
 ```
 
+## High throughput
+
+The optional [10,000 jobs/s capacity test](docs/OPERATIONS.md#sustained-throughput-test)
+checks durable completions over 60 seconds and includes drain time. It uses
+four static partitions, batched inserts, batched handler writes and batched
+completions. The optional SQL profiles trade slower administrative queries
+for less index maintenance. Standard migrations keep all indexes.
+
 ## Production controls
 
 Use `PostgresStore::connect_verified(url, max_connections)` or
 `MariaDbStore::connect_verified(url, max_connections)` with a nonzero pool
 size and a trusted server certificate. The regular `connect` method honors
-the URL TLS policy. Both constructors check new and reused connections for read-only mode.
+the URL TLS policy. Both constructors check for read-only mode on connection
+and after at least one second of idle time. If a busy session becomes
+read-only, a store write can fail. The store retires that session.
 
 - Set `with_persistence_limits(write, drain)` to bound each final result and
   the entire shutdown. Writes default to 30 seconds. The default drain covers
