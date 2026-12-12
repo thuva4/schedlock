@@ -50,7 +50,7 @@ jobs:
       integration_backends: ${{ steps.detect.outputs.integration_backends }}
       sustained_backends: ${{ steps.detect.outputs.sustained_backends }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         if: github.event_name != 'workflow_dispatch'
         with:
           fetch-depth: 0
@@ -107,7 +107,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
@@ -193,7 +193,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Check workspace compilation
@@ -219,7 +219,7 @@ jobs:
       DB_BACKEND: ${{ matrix.target.backend }}
       LOAD_SECONDS: '30'
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -256,7 +256,7 @@ jobs:
       DB_BACKEND: ${{ matrix.backend }}
       SCHEDLOCK_10K: '1'
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
