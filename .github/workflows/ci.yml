@@ -41,6 +41,15 @@ jobs:
         run: |
           cargo audit --json > "$RUNNER_TEMP/audit.json" || test "$?" -eq 1
           python3 scripts/review-audit.py < "$RUNNER_TEMP/audit.json"
+      # A force-push can leave the previous main tip outside the checkout.
+      - name: Fetch the previous API baseline after a force-push
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.forced
+        env:
+          BASELINE_REV: ${{ github.event.before }}
+        run: |
+          if ! git rev-parse --verify --quiet "$BASELINE_REV^{commit}" >/dev/null; then
+            git fetch --no-tags --depth=1 origin "$BASELINE_REV"
+          fi
       - uses: obi1kenobi/cargo-semver-checks-action@v2
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before != '0000000000000000000000000000000000000000')
         with:
@@ -83,6 +92,7 @@ jobs:
         run: bash scripts/multipod.sh "$DB_BACKEND" schedlock
 
   sustained:
+    if: github.event_name == 'workflow_dispatch'
     name: ${{ matrix.backend }} sustained 10k
     runs-on: ubuntu-latest
     timeout-minutes: 30

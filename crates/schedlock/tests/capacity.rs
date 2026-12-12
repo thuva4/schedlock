@@ -149,6 +149,25 @@ impl Database {
             .await
     }
 
+    // Once all submissions have committed, one unfinished row is enough to
+    // keep waiting. Avoid recounting a growing set of completions every tick.
+    async fn draining(&self) -> bool {
+        let query = "SELECT 1 FROM schedlock_triggers
+            WHERE state IN ('Pending', 'Running', 'Failed', 'DeadLetter') LIMIT 1";
+        match self {
+            Self::Pg(pool) => sqlx::query(query)
+                .fetch_optional(pool)
+                .await
+                .unwrap()
+                .is_some(),
+            Self::Maria(pool) => sqlx::query(query)
+                .fetch_optional(pool)
+                .await
+                .unwrap()
+                .is_some(),
+        }
+    }
+
     async fn effects(&self, start: i64) -> Vec<Effect> {
         let select = "SELECT e.id,e.scheduled_us,e.started_us,e.attempts,e.worker,t.state
             FROM effects e JOIN schedlock_triggers t ON t.id=e.id WHERE e.scheduled_us >= ";
@@ -358,12 +377,9 @@ async fn phase(db: &Database, rate: usize, seconds: usize) {
         admission_time.as_secs_f64()
     ));
     let mut last = Instant::now();
-    while db.completed().await < previous + total as i64 {
+    while db.draining().await {
         if last.elapsed() >= Duration::from_secs(10) {
-            println!(
-                "draining {rate}/s: {} of {total} complete",
-                db.completed().await - previous
-            );
+            println!("draining {total} jobs offered at {rate}/s");
             assert_eq!(
                 db.count("SELECT COUNT(*) FROM schedlock_triggers WHERE state='DeadLetter'")
                     .await,
@@ -382,6 +398,10 @@ async fn phase(db: &Database, rate: usize, seconds: usize) {
             Some(due),
             "unexpected occurrence {id}"
         );
+        if attempts != 1 {
+            let history = store.history(Uuid::parse_str(&id).unwrap(), 0, 10).await;
+            eprintln!("unexpected delivery count for {id}, worker {worker}, history {history:?}");
+        }
         assert_eq!(attempts, 1, "duplicate delivery {id}");
         assert_eq!(state, "Completed");
         workers.insert(worker);
