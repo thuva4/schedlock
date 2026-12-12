@@ -1,7 +1,39 @@
 name: CI
-on: [push, pull_request, workflow_dispatch]
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      backend:
+        description: Database backend to run
+        type: choice
+        default: all
+        options:
+          - all
+          - postgres
+          - mariadb
+      sustained_10k:
+        description: Run sustained 10k jobs/s capacity test
+        type: boolean
+        default: true
+      run_integration:
+        description: Also run regular Rust, cross-platform, and integration checks
+        type: boolean
+        default: false
+
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+defaults:
+  run:
+    shell: bash
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
@@ -9,8 +41,69 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.detect.outputs.code }}
+      integration_backends: ${{ steps.detect.outputs.integration_backends }}
+      sustained_backends: ${{ steps.detect.outputs.sustained_backends }}
+    steps:
+      - uses: actions/checkout@v6
+        if: github.event_name != 'workflow_dispatch'
+        with:
+          fetch-depth: 0
+      - id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          INPUT_BACKEND: ${{ inputs.backend || 'all' }}
+        run: |
+          code=true
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            if ! git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$PR_BASE" || true
+            fi
+            if changed=$(git diff --name-only "$PR_BASE" HEAD 2>/dev/null) && [[ -n "$changed" ]]; then
+              if ! grep -iqvE '\.md$' <<< "$changed"; then
+                code=false
+              fi
+            fi
+          elif [[ "$EVENT_NAME" == "push" ]]; then
+            if [[ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]] \
+              && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              if changed=$(git diff --name-only "$PUSH_BEFORE" HEAD 2>/dev/null) && [[ -n "$changed" ]]; then
+                if ! grep -iqvE '\.md$' <<< "$changed"; then
+                  code=false
+                fi
+              fi
+            fi
+          fi
+
+          case "$INPUT_BACKEND" in
+            postgres)
+              integration_backends='[{"backend":"postgres","versions":"14 16"}]'
+              sustained_backends='["postgres"]'
+              ;;
+            mariadb)
+              integration_backends='[{"backend":"mariadb","versions":"10.6 11.4"}]'
+              sustained_backends='["mariadb"]'
+              ;;
+            *)
+              integration_backends='[{"backend":"postgres","versions":"14 16"},{"backend":"mariadb","versions":"10.6 11.4"}]'
+              sustained_backends='["postgres","mariadb"]'
+              ;;
+          esac
+
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "integration_backends=$integration_backends" >> "$GITHUB_OUTPUT"
+          echo "sustained_backends=$sustained_backends" >> "$GITHUB_OUTPUT"
+
   checks:
-    name: Rust and security
+    name: Rust, docs & security
+    if: github.event_name != 'workflow_dispatch' || inputs.run_integration || !inputs.sustained_10k
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -21,26 +114,39 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - name: Check Rust, test the API and benchmark throughput
-        env:
-          RUSTDOCFLAGS: -D warnings
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
+      - name: Check feature matrix
         run: |
-          cargo fmt --all -- --check
-          cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
           cargo check -p schedlock --no-default-features --locked
           cargo check -p schedlock-core --tests --no-default-features --locked
           cargo check -p schedlock --features postgres --locked
           cargo check -p schedlock --features mariadb --locked
-          cargo doc --no-deps --workspace --all-features --locked
+          cargo check -p schedlock --features opentelemetry --locked
+      - name: Build rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --workspace --all-features --locked
+      - name: Run core unit, contract, resilience, OTel, and doc tests
+        run: |
+          cargo test --locked -p schedlock-core --all-features --lib
           cargo test --locked -p schedlock-core --all-features --test contract --test resilience --test otel
-          cargo bench --locked -p schedlock-core --bench throughput
+          cargo test --locked --workspace --all-features --doc
+      - name: Smoke-test in-memory examples
+        run: |
+          cargo run --locked -p schedlock --example once
+          cargo run --locked -p schedlock --example operations
+      - name: Run throughput microbenchmark
+        run: cargo bench --locked -p schedlock-core --bench throughput | tee "$RUNNER_TEMP/bench.txt"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
       - name: Check dependency advisories
         run: |
           cargo audit --json > "$RUNNER_TEMP/audit.json" || test "$?" -eq 1
-          python3 scripts/review-audit.py < "$RUNNER_TEMP/audit.json"
+          python3 scripts/review-audit.py < "$RUNNER_TEMP/audit.json" | tee "$RUNNER_TEMP/audit-review.txt"
       # A force-push can leave the previous main tip outside the checkout.
       - name: Fetch the previous API baseline after a force-push
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.forced
@@ -50,56 +156,102 @@ jobs:
           if ! git rev-parse --verify --quiet "$BASELINE_REV^{commit}" >/dev/null; then
             git fetch --no-tags --depth=1 origin "$BASELINE_REV"
           fi
-      - uses: obi1kenobi/cargo-semver-checks-action@v2
+      - name: Check public API compatibility
+        uses: obi1kenobi/cargo-semver-checks-action@v2
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before != '0000000000000000000000000000000000000000')
         with:
           baseline-rev: ${{ github.event.pull_request.base.sha || github.event.before }}
           feature-group: all-features
+      - name: Publish step summary
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/bench.txt" ]]; then
+            {
+              echo "### Throughput microbenchmark"
+              echo '```text'
+              cat "$RUNNER_TEMP/bench.txt"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ -f "$RUNNER_TEMP/audit-review.txt" ]]; then
+            {
+              echo "### Dependency advisory review"
+              echo '```text'
+              cat "$RUNNER_TEMP/audit-review.txt"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  cross-platform:
+    name: Core (${{ matrix.os }})
+    needs: [changes]
+    if: (github.event_name != 'workflow_dispatch' && needs.changes.outputs.code == 'true') || (github.event_name == 'workflow_dispatch' && inputs.run_integration)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check workspace compilation
+        run: cargo check --workspace --all-features --locked
+      - name: Run core unit, contract, resilience, and OTel tests
+        run: |
+          cargo test --locked -p schedlock-core --all-features --lib
+          cargo test --locked -p schedlock-core --all-features --test contract --test resilience --test otel
+      - name: Smoke-test once example
+        run: cargo run --locked -p schedlock --example once
 
   integration:
-    name: ${{ matrix.backend }}
+    name: Integration (${{ matrix.target.backend }})
+    needs: [changes]
+    if: (github.event_name != 'workflow_dispatch' && needs.changes.outputs.code == 'true') || (github.event_name == 'workflow_dispatch' && inputs.run_integration)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { backend: postgres, versions: '14 16' }
-          - { backend: mariadb, versions: '10.6 11.4' }
+        target: ${{ fromJson(needs.changes.outputs.integration_backends) }}
     env:
-      DB_BACKEND: ${{ matrix.backend }}
+      DB_BACKEND: ${{ matrix.target.backend }}
       LOAD_SECONDS: '30'
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ${{ matrix.backend }}
-      - name: Test both database versions and primary failover
+          shared-key: ${{ matrix.target.backend }}
+      - name: Test database version matrix
         run: |
-          for version in ${{ matrix.versions }}; do
+          for version in ${{ matrix.target.versions }}; do
             echo "::group::$DB_BACKEND $version"
             DB_TAG="$version" cargo test --locked -p "schedlock-$DB_BACKEND" --test cluster -- --ignored --nocapture
             echo "::endgroup::"
           done
-          bash scripts/failover.sh "$DB_BACKEND"
-      - name: Test worker loss, sustained load and bursts
+      - name: Run primary failover drill
+        run: bash scripts/failover.sh "$DB_BACKEND"
+      - name: Test worker loss, sustained load, and bursts
         run: cargo test --release --locked -p schedlock --all-features --test capacity -- --ignored --nocapture
-      - uses: helm/kind-action@v1
+      - name: Create disposable kind cluster
+        uses: helm/kind-action@v1
         with:
           cluster_name: schedlock
-      - name: Test pod recovery and verify at least 500 jobs/s
+      - name: Test Kubernetes rolling upgrade and pod recovery
         run: bash scripts/multipod.sh "$DB_BACKEND" schedlock
 
   sustained:
-    if: github.event_name == 'workflow_dispatch'
-    name: ${{ matrix.backend }} sustained 10k
+    name: Sustained 10k (${{ matrix.backend }})
+    needs: [changes]
+    if: github.event_name == 'workflow_dispatch' && inputs.sustained_10k
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        backend: [postgres, mariadb]
+        backend: ${{ fromJson(needs.changes.outputs.sustained_backends) }}
     env:
       DB_BACKEND: ${{ matrix.backend }}
       SCHEDLOCK_10K: '1'
@@ -112,8 +264,13 @@ jobs:
           save-if: 'false'
       - name: Record runner capacity
         run: |
-          nproc
-          free -h
-          df -h .
+          {
+            echo "### Runner capacity ($DB_BACKEND)"
+            echo '```text'
+            nproc
+            free -h
+            df -h .
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Verify 10,000 durable completions per second
         run: cargo test --release --locked -p schedlock --all-features --test capacity -- --ignored --nocapture

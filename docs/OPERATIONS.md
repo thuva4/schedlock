@@ -510,8 +510,11 @@ using these measurements to size a deployment.
 
 Use a dedicated Docker runner to measure capacity. Run each backend separately.
 To run both sustained jobs on GitHub-hosted runners, select **Run workflow**
-in the CI workflow. Pushes and pull requests still run the shorter capacity
-and burst tests. The sustained threshold applies only to the manual jobs.
+in the CI workflow. The dispatch form lets you choose the backend (`all`,
+`postgres`, or `mariadb`) and defaults to running the sustained 10k jobs
+without re-running the regular integration matrix. Pushes and pull requests
+still run the shorter capacity and burst tests. The sustained threshold applies
+only to the manual jobs.
 
 ```sh
 SCHEDLOCK_10K=1 DB_BACKEND=postgres cargo test --release --locked -p schedlock --all-features --test capacity -- --ignored --nocapture
