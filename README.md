@@ -1,53 +1,158 @@
+<div align="center">
+
 # schedlock
 
-An async Rust scheduler for services that share a PostgreSQL or MariaDB database.
-Each replica runs the same handlers. The database stores schedules, retries and
-renewable leases. The default in-memory store is useful for tests and local jobs.
+**Durable, leaderless async job scheduling for Rust backed by PostgreSQL or MariaDB.**
 
-Read the [operations guide](docs/OPERATIONS.md) before upgrading or deploying.
-The [security review](SECURITY.md) covers dependency findings and access controls.
+[![CI](https://github.com/thuva4/schedlock/actions/workflows/ci.yml/badge.svg)](https://github.com/thuva4/schedlock/actions/workflows/ci.yml)
+[![Scheduled Security & Drift](https://github.com/thuva4/schedlock/actions/workflows/scheduled.yml/badge.svg)](https://github.com/thuva4/schedlock/actions/workflows/scheduled.yml)
+![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)
+![Backends](https://img.shields.io/badge/backends-PostgreSQL%2014%2B%20%7C%20MariaDB%2010.6%2B-336791.svg)
+![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 
-## Run a job
+[Quickstart](#quickstart) · [Why schedlock?](#why-schedlock) · [Features](#features) · [Architecture](#architecture) · [Operations Guide](docs/OPERATIONS.md) · [Specification](docs/SPEC.md) · [Security](SECURITY.md)
+
+</div>
+
+---
+
+Each replica runs the same named async handlers while your primary SQL database
+stores schedules, retry state, event history, and renewable leases. Use the
+built-in `MemoryStore` for local jobs and fast tests, or enable `postgres` or
+`mariadb` for multi-pod production clusters.
+
+> Read the [operations guide](docs/OPERATIONS.md) before upgrading or deploying.
+> The [security review](SECURITY.md) covers dependency findings and access controls.
+
+## Why schedlock?
+
+- **Fewer dependencies** — Run durable schedules directly on PostgreSQL or MariaDB
+  instead of operating a separate Redis, RabbitMQ, or ZooKeeper cluster. Job state
+  lives alongside application data in your existing backups.
+- **Leaderless multi-pod coordination** — Every replica polls and claims due rows
+  with `SKIP LOCKED` and renewable leases. **No scheduler leader election is
+  required.**
+- **Fenced at-least-once recovery** — Each attempt carries a unique lease token
+  that fences stale renewals and final writes, paired with a stable
+  `(job.id, job.scheduled_at)` key for downstream idempotency.
+- **Production controls & visibility** — Pause, reschedule, cancel, or replay
+  dead letters via `AdminStore`, export Prometheus metrics via `MetricsRegistry`,
+  propagate W3C trace context via OpenTelemetry, and bound table growth with the
+  retention runner.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  P[Producers / Services] -->|insert, register_once, with_current_trace| DB[(PostgreSQL 14+ / MariaDB 10.6+<br/>triggers · queues · partitions · history)]
+  DB <-->|SKIP LOCKED claims & lease renewals| W1[Replica Pod 1<br/>rev 1..N]
+  DB <-->|SKIP LOCKED claims & lease renewals| W2[Replica Pod 2<br/>rev 1..N]
+  W1 --> H[Named Async Handlers / Outbox]
+  W2 --> H
+  DB -.->|LISTEN / NOTIFY optional| W1
+  DB -.->|LISTEN / NOTIFY optional| W2
+```
+
+| Crate | Purpose |
+| --- | --- |
+| [`schedlock`](crates/schedlock/Cargo.toml) | Application facade re-exporting core types and optional SQL stores (`postgres`, `mariadb`, `opentelemetry`) |
+| [`schedlock-core`](crates/schedlock-core/Cargo.toml) | Scheduler runtime, domain model, retry/misfire logic, `JobStore`/`AdminStore`/`ClusterStore`, metrics, and `MemoryStore` |
+| [`schedlock-postgres`](crates/schedlock-postgres/Cargo.toml) | SQLx PostgreSQL store, migrations `0001`–`0008`, `LISTEN`/`NOTIFY` wakeups, and optional throughput profiles |
+| [`schedlock-mariadb`](crates/schedlock-mariadb/Cargo.toml) | SQLx MariaDB/InnoDB store, migrations `0001`–`0008`, queue guards, and optional throughput profiles |
+
+## Features
+
+- **Scheduling & timezones** — One-shots, delayed runs, fixed intervals, 5- and
+  7-field cron expressions, and IANA timezones (`Trigger::cron_in_timezone`)
+  stored in UTC with microsecond precision and configurable misfire policies.
+- **Queues, partitions & priorities** — Named queues with cluster-wide active
+  lease caps (`declare_queue`), four priority tiers (`Critical`, `High`,
+  `Normal`, `Low`), static routing or elastic `with_dynamic_partitions`, and
+  rolling-upgrade `revision` gating.
+- **Resilience & protection** — Exponential retry backoff with uniform jitter,
+  `JobError::Permanent` vs `JobError::Transient`, per-handler concurrency/spacing
+  limits and circuit breakers (`limit_handler`), `with_strict_handlers()`, and
+  bounded shutdown/persistence budgets.
+- **Optional transactional outbox** — `Scheduler::dispatcher` advances a source
+  schedule and inserts a delivery job in one database transaction so broker
+  publication stays decoupled from scheduling.
+- **Administration & observability** — `AdminStore` lifecycle commands (`Pause`,
+  `Resume`, `Reschedule`, `Cancel`, `Replay`, `Discard`), bounded
+  `purge_completed_before` / `prune_history` / `run_retention`, `MetricsRegistry`
+  Prometheus output, `queue_stats`, and `opentelemetry` span propagation.
+
+## Requirements & Supported Stores
+
+| Feature | Store / Capability | Supported Engine | Local Compose URL |
+| --- | --- | --- | --- |
+| Default (no features) | `MemoryStore` | In-process (tests & local jobs) | — |
+| `postgres` | `PostgresStore` | PostgreSQL 14+ | `postgres://schedlock:schedlock@localhost:5432/schedlock` |
+| `mariadb` | `MariaDbStore` | MariaDB 10.6+ with InnoDB | `mysql://schedlock:schedlock@localhost:3306/schedlock` |
+| `opentelemetry` | `schedlock.execute` spans & trace propagation | OpenTelemetry 0.31 | — |
+
+## Quickstart
+
+### 1. Add the dependency
+
+```toml
+[dependencies]
+# In-memory store only:
+schedlock = "0.1"
+
+# Or enable PostgreSQL / MariaDB and OpenTelemetry:
+# schedlock = { version = "0.1", features = ["postgres", "opentelemetry"] }
+```
+
+### 2. Run a job in memory
 
 ```rust
 use schedlock::*;
 use std::sync::Arc;
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let store = Arc::new(MemoryStore::default());
     let mut scheduler = Scheduler::builder(store.clone()).build()?;
     let stop = CancellationToken::new();
     let done = stop.clone();
+
     scheduler.register("hello", move |job| {
         let done = done.clone();
-        async move { println!("{}", job.id); done.cancel(); Ok(()) }
+        async move {
+            println!("{}", job.id);
+            done.cancel();
+            Ok(())
+        }
     });
+
     store.insert(Trigger::once("hello", Utc::now())).await?;
     scheduler.run(stop).await
 }
 ```
 
-With stable Rust installed, run the [one-shot example](crates/schedlock/examples/once.rs).
+With stable Rust installed, run the [one-shot example](crates/schedlock/examples/once.rs):
 
 ```sh
 cargo run -p schedlock --example once
 ```
 
-The example schedules a greeting, waits for the handler, stops polling and
+The example schedules a greeting, waits for the handler, stops polling, and
 checks that the trigger reached `Completed`. A service can keep a clone of
-`CancellationToken` and call `cancel()` from its shutdown signal handler.
-Await `Scheduler::run` to drain acquired work. Each cooperative handler has a
-five-minute timeout by default. Blocking operations need their own deadline.
+`CancellationToken` and call `cancel()` from its shutdown signal handler, then
+await `Scheduler::run` to drain acquired work. Each cooperative handler has a
+five-minute timeout by default; blocking operations need their own deadline.
 
-## Use a durable store
+### 3. Connect PostgreSQL or MariaDB
 
-Enable `postgres`, `mariadb`, or both on the `schedlock` crate. In the example,
-replace the construction of `MemoryStore` with one of these blocks.
+Start local databases with [Docker Compose](docker-compose.yml) (development
+credentials only):
 
-| Feature | Supported database | Compose URL |
-| --- | --- | --- |
-| `postgres` | PostgreSQL 14+ | `postgres://schedlock:schedlock@localhost:5432/schedlock` |
-| `mariadb` | MariaDB 10.6+ with InnoDB | `mysql://schedlock:schedlock@localhost:3306/schedlock` |
+```sh
+docker compose up -d --wait
+```
+
+Replace `MemoryStore` with `PostgresStore` or `MariaDbStore` and apply
+migrations:
 
 ```rust
 let store = Arc::new(PostgresStore::connect(&url).await?);
@@ -59,44 +164,23 @@ let store = Arc::new(MariaDbStore::connect(&url).await?);
 store.migrate().await?;
 ```
 
-Use `docker compose up -d --wait` for the local databases. The Compose credentials
-are for local development. `connect()` sets a 5-second pool acquisition timeout and
-session-level statement, lock, and idle-transaction timeouts (`30s`, `5s`, `15s`).
-Use `new(pool)` to supply a configured SQLx pool with equivalent limits.
-The built-in migrator uses SQLx's migration history table. If the application
-already manages migrations, apply the [PostgreSQL migrations](crates/schedlock-postgres/migrations)
-or [MariaDB migrations](crates/schedlock-mariadb/migrations) in numerical
-order through that system and omit `migrate()`. Both backends export `SCHEMA`
-for a fresh database. Apply all missing migrations through 0006.
+`connect()` sets a 5-second pool acquisition timeout and session-level
+statement, lock, and idle-transaction timeouts (`30s`, `5s`, `15s`). Use
+`connect_verified(url, max_connections)` in production for verified TLS and
+writer checks, or `new(pool)` to supply an existing SQLx pool with equivalent
+limits.
 
-## Run multiple pods
+The built-in migrator uses SQLx's migration history table. If your application
+already manages migrations, apply the
+[PostgreSQL migrations](crates/schedlock-postgres/migrations) or
+[MariaDB migrations](crates/schedlock-mariadb/migrations) in numerical order
+through that system and omit `migrate()`. Both backends also export `SCHEMA` for
+a fresh database. Apply all missing migrations through `0008`.
 
-Run an active scheduler in each pod. **No scheduler leader election is required.**
-All pods use the same writable database endpoint. Each claim locks due rows,
-skips rows another pod has locked and commits a renewable lease. If a pod
-stops renewing, another compatible pod can claim the occurrence after expiry.
+## Schedules, Timezones & Misfires
 
-See the [replica example](crates/schedlock/examples/replica.rs) and
-[rollout procedure](docs/OPERATIONS.md#run-multiple-pods). Use `register_once`
-with the same namespace, job and trigger names on every replica. The first
-registration wins. A restart cannot reset a completed or paused schedule.
-Use `store.get(id)` to inspect the stored definition and `store.owner(id)`
-to identify the current worker.
-
-Each scheduler consumes one queue partition. Use `declare_queue` to cap active
-leases across all partitions of a named queue. The default route is queue
-`default`, partition 0, revision 1, with no cluster cap. A worker handles jobs
-up to its declared revision. During an upgrade, older workers leave newer
-jobs pending until an eligible worker is available.
-
-For separate execution or broker publishing, use the
-[transactional outbox](docs/OPERATIONS.md#optional-transactional-outbox).
-You supply the publisher handler and broker client.
-
-## Define a schedule
-
-Times are UTC with microsecond precision. `Trigger::once` accepts an instant.
-`Trigger::delayed` adds a positive delay to a base time. Fixed intervals
+Times are UTC with microsecond precision. `Trigger::once` accepts an instant,
+`Trigger::delayed` adds a positive delay to a base time, and fixed intervals
 advance from their original schedule even when handlers take time to run.
 
 ```rust
@@ -104,33 +188,37 @@ let now = Utc::now();
 let tick = Trigger::interval("refresh", now, Duration::from_secs(60))
     .with_misfire(MisfirePolicy::SkipMissed)
     .with_grace(Duration::from_secs(5))
-    .with_retry(RetryPolicy::exponential(Duration::from_secs(1), Duration::from_secs(30))
-        .with_max_retries(3));
+    .with_retry(
+        RetryPolicy::exponential(Duration::from_secs(1), Duration::from_secs(30))
+            .with_max_retries(3),
+    );
 store.insert(tick).await?;
 store.insert(Trigger::cron("report", "0 9 * * MON-FRI", now)).await?;
 store.insert(Trigger::cron("audit", "30 0 9 ? * MON 2027", now)).await?;
 ```
 
-Cron schedules start strictly after the supplied base. Five fields start with
-minutes and use Sunday 0 or 7. Seven fields add seconds at the start and a
-year at the end, with Sunday 1. Use weekday names to avoid ambiguity.
-To run a fixed local time, use
-`Trigger::cron_in_timezone("report", "30 1 * * *", "Europe/London", now)?`.
-The scheduler stores the IANA zone with the expression and keeps occurrence
-timestamps in UTC. A fixed time in the spring gap runs at the first valid
-instant. A repeated fixed time runs once at the earlier instant. Upgrade
-all consumers before submitting zoned expressions.
+Cron schedules start strictly after the supplied base:
 
-The parser is Croner. Six fields and aliases such as `@daily` are rejected.
+- **5 fields**: starts with minutes; Sunday is `0` or `7`.
+- **7 fields**: adds seconds at the start and year at the end; Sunday is `1`.
+  Use weekday names (`MON-FRI`) to avoid ambiguity.
+- **Zoned cron**: use
+  `Trigger::cron_in_timezone("report", "30 1 * * *", "Europe/London", now)?`.
+  The scheduler stores the IANA zone with the expression and keeps occurrence
+  timestamps in UTC. A fixed time in a spring DST gap runs at the first valid
+  instant; a repeated fall-back time runs once at the earlier instant. Upgrade
+  all consumers before submitting zoned expressions.
+- **Parser**: powered by Croner. Six fields and aliases such as `@daily` are
+  rejected.
 
 Use `Trigger::with_priority(Priority::Critical | High | Normal | Low)` to
 prioritize due jobs within each partition. Trigger validation rejects handler
-names over 128 bytes or containing NUL bytes, and payloads over 1 MiB.
-Check `err.is_retryable()` to distinguish transient store/deadlock errors from
+names over 128 bytes or containing NUL bytes, and payloads over 1 MiB. Check
+`err.is_retryable()` to distinguish transient store/deadlock errors from
 permanent validation or duplicate errors.
 
-The default grace period is one second. Beyond that period, the policy
-determines how a new occurrence handles missed ticks.
+The default grace period is one second. Beyond that period, the misfire policy
+determines how a new occurrence handles missed ticks:
 
 | Policy | Behaviour |
 | --- | --- |
@@ -139,162 +227,163 @@ determines how a new occurrence handles missed ticks.
 | `CatchUpAll` | Run every missed tick in order, one per claim. |
 
 For a 60-second interval, a handler finishing after 90 seconds leaves the
-60-second tick 30 seconds late. The next claim checks grace. With five seconds
-of grace, `SkipMissed` waits for second 120. Both other policies run the late
-tick immediately. If the next run also takes 90 seconds, at second 180
-`FireOnceNow` runs one late tick and resumes at second 240. `CatchUpAll`
-keeps the tick at second 180 pending and can accumulate an unbounded backlog.
-A single trigger never runs overlapping valid leases.
+60-second tick 30 seconds late. With five seconds of grace, `SkipMissed` waits
+for second 120 while the other policies run the late tick immediately. If the
+next run also takes 90 seconds, at second 180 `FireOnceNow` runs one late tick
+and resumes at second 240, whereas `CatchUpAll` keeps second 180 pending and can
+accumulate an unbounded backlog. A single trigger never holds overlapping valid
+leases.
 
-Use `register_with_context` for cancellation and typed failures.
+## Handlers, Retries & Protection
+
+Use `register_with_context` for cancellation tokens and typed failures:
 
 ```rust
 scheduler.register_with_context("parse", |ctx| async move {
     let Some(text) = ctx.job.payload.as_str() else {
         return Err(JobError::Permanent("expected text".into()));
     };
-    let _ = text.parse::<u64>()
+    let _ = text
+        .parse::<u64>()
         .map_err(|_| JobError::Permanent("invalid number".into()))?;
     Ok(())
 });
 ```
 
-Permanent errors go directly to `DeadLetter`. Ordinary Rust errors propagated
-with `?` become `JobError::Transient`. Their display text is stored. Map
-sensitive diagnostics to safe messages first. The existing `register` method
-treats a returned error string as transient. Transient errors,
-timeouts, panics and missing registrations use the retry policy. The backoff
-ceiling doubles from `base` up to `cap`. Built-in stores choose a uniform delay
-from half the ceiling to the full ceiling. Use `.with_retry_jitter(Jitter::None)`
-for deterministic retries. The default permits zero retries. Exhaustion moves
-the trigger to `DeadLetter` and stops further occurrences.
+- `JobError::Permanent` routes directly to `DeadLetter`.
+- Ordinary Rust errors propagated with `?` become `JobError::Transient`, storing
+  their display text (map sensitive diagnostics to safe messages first).
+- The simpler `register` method treats any returned error string as transient.
+- Transient errors, timeouts, panics, and missing registrations use the retry
+  policy: the backoff ceiling doubles from `base` up to `cap`, with built-in
+  stores picking a uniform delay from half the ceiling to the full ceiling. Use
+  `.with_retry_jitter(Jitter::None)` for deterministic retries. The default
+  policy permits zero retries; exhaustion moves the trigger to `DeadLetter`.
 
 ### Protect a deployment
 
-Enable `scheduler.with_strict_handlers()` to stop on an unknown handler.
-The job stays leased until expiry, when a compatible replica can reclaim it.
-To limit a dependency on each replica, call
-`scheduler.limit_handler("parse", 4, Duration::from_millis(20), Some((5, Duration::from_secs(10))))?`.
-This allows four concurrent calls, spaces starts by 20 ms and pauses new calls
-for 10 seconds after five consecutive transient failures. The built-in stores
-skip throttled handlers and limit each batch to the available slots for
-each handler. Other handlers can share the batch. Use separate queues if
-a large throttled backlog slows scans.
+- Enable `scheduler.with_strict_handlers()` to stop on an unknown handler; the
+  job stays leased until expiry so a compatible replica can reclaim it.
+- Rate-limit and circuit-break a dependency per replica with
+  `scheduler.limit_handler("parse", 4, Duration::from_millis(20), Some((5, Duration::from_secs(10))))?`:
+  four concurrent calls, 20 ms start spacing, and a 10-second pause after five
+  consecutive transient failures. Built-in stores skip throttled handlers and
+  cap batches to available slots while letting other handlers share the batch.
+  Use separate queues if a large throttled backlog slows scans.
 
-## Delivery and recovery
+## Multi-Pod Deployments & Leases
 
-A row lock protects each claim. The transaction ends before the handler starts.
-Each replica backs off to a 250 ms idle ceiling by default, runs up to eight handlers, and
-renews 30-second leases every 10 seconds. Workers must present the current
-lease token before renewal or completion. Another replica can reclaim an
-expired lease. Keep handlers asynchronous so the runtime can renew leases.
+Run an active scheduler in each pod against the same writable database endpoint.
+Each claim locks due rows, skips rows another pod has locked, and commits a
+renewable lease. If a pod stops renewing, another compatible pod reclaims the
+occurrence after expiry.
 
-A transient renewal error triggers retries within the existing lease. A
-confirmed loss or local expiry cancels `ctx.lease_lost` and `ctx.cancellation`.
-The runtime gives the handler a configurable cancellation grace period
-(100 ms by default, set via `with_cancellation_grace`) to observe cancellation,
-ignores its result and aborts any remaining task. Execution timeouts also cancel
-`ctx.cancellation` and wait for that grace window before aborting. On shutdown,
-`ctx.shutdown` and `ctx.cancellation` signal the handler to drain without
-cancelling `ctx.lease_lost`. A handler that returns success during shutdown
-still needs a valid lease, and final-write retries continue renewing the lease
-while the write is pending. The default limit is eight attempts or 30 seconds,
-whichever comes first. The tokens also signal the end of an attempt. Pass a
-clone to child tasks. Blocking calls and external effects can outlive
-cancellation.
+- See the [replica example](crates/schedlock/examples/replica.rs) and
+  [rollout procedure](docs/OPERATIONS.md#run-multiple-pods).
+- Use `register_once` with the same namespace, job, and trigger names on every
+  replica; the first registration wins so restarts cannot reset a completed or
+  paused schedule. Inspect state via `store.get(id)` and `store.owner(id)`.
+- Each scheduler consumes one queue partition (or elastic partitions via
+  `with_dynamic_partitions`). Use `declare_queue` to cap active leases across
+  all partitions of a named queue. The default route is queue `default`,
+  partition `0`, revision `1`, with no cluster cap. Workers handle jobs up to
+  their declared revision during rolling upgrades.
+- For decoupled publication to external brokers, use the
+  [transactional outbox](docs/OPERATIONS.md#optional-transactional-outbox) via
+  `Scheduler::dispatcher`.
 
-**Recovery provides at-least-once delivery.** A worker can crash after an
-external effect and before it records completion. Deduplicate effects using
-`(job.id, job.scheduled_at)`, which stays stable across retries and recovery.
-Use a transaction or a downstream idempotency key for that check.
+## Delivery, Cancellation & Shutdown
 
-## Operate a scheduler
+A row lock protects each claim, and the transaction ends before the handler
+starts. By default, each replica backs off to a 250 ms idle ceiling, runs up to
+eight handlers, and renews 30-second leases every 10 seconds. Keep handlers
+asynchronous so the runtime can renew leases.
 
-Use `Scheduler::with_resilience` to set the handler deadline, the deadline for
-individual store calls, and the maximum polling backoff. Call `metrics()`
-before starting the scheduler, or register multiple schedulers into a
-`MetricsRegistry` for a single labeled Prometheus endpoint. Expose
-`metrics.prometheus()` or `registry.prometheus()` through your service. Enable
-the `opentelemetry` feature to emit an attributed `schedlock.execute` span for
-each attempt through the application’s OpenTelemetry tracer provider. Call
-`.with_history(false)` on a store to skip `schedlock_history` writes at high
-scale.
+- A confirmed lease loss or local expiry cancels `ctx.lease_lost` and
+  `ctx.cancellation`, waits up to `with_cancellation_grace` (100 ms default),
+  ignores the result, and aborts any remaining task. Execution timeouts follow
+  the same grace window.
+- On shutdown, `ctx.shutdown` and `ctx.cancellation` signal the handler to drain
+  without cancelling `ctx.lease_lost`. Final-write retries continue renewing the
+  lease while pending (default: 8 attempts or 30 seconds). Pass clones of the
+  tokens to child tasks; blocking calls and external effects can outlive
+  cancellation.
+- **At-least-once delivery:** Deduplicate external effects with
+  `(job.id, job.scheduled_at)`, which stays stable across retries and recovery.
+- **Verified pools:** `PostgresStore::connect_verified(url, max_connections)` and
+  `MariaDbStore::connect_verified(url, max_connections)` enforce verified TLS
+  and check for read-only mode on connect and after 1 second of idle time,
+  retiring sessions demoted mid-flight. Configure
+  `with_persistence_limits(write, drain)` to bound each final write and total
+  shutdown drain (default: 30s write, 340.1s drain).
 
-All three stores implement `AdminStore`. Pause or reschedule waiting work,
-cancel a live lease, and review history before replaying a dead letter.
-Call `purge_completed_before(cutoff)` in bounded batches to remove completed
-one-off jobs. This preserves registration keys, dead letters and history.
-Use `prune_history` separately. See [retention](docs/OPERATIONS.md#retention).
+## Operations, Retention & Observability
 
-Run the [administration example](crates/schedlock/examples/operations.rs).
+- **Administration (`AdminStore`)**: Pause, resume, reschedule, or cancel live
+  work; inspect `list`, `dead_letters`, `history`, `store.get_by_key(&key)`, and
+  `store.list_queue(&route, handler, after, limit)` before replaying or
+  discarding. Run the [administration example](crates/schedlock/examples/operations.rs):
+  ```sh
+  cargo run -p schedlock --example operations
+  ```
+- **Retention**: Call `purge_completed_before(cutoff)` and `prune_history(cutoff)`
+  in bounded batches, or spawn `run_retention(store, RetentionConfig::default(), stop)`.
+  See [retention](docs/OPERATIONS.md#retention).
+- **Metrics & Tracing**: Call `metrics()` before starting a scheduler, or share
+  a `MetricsRegistry` across schedulers to serve `registry.prometheus()`. Use
+  `store.queue_stats(&route).await?.prometheus()` for backlog, oldest due age,
+  expired leases, and dead letters. Enable `opentelemetry` and call
+  `trigger.with_current_trace()` inside producer spans to propagate trace context
+  into `schedlock.execute` spans. Call `.with_history(false)` on a store to skip
+  `schedlock_history` writes at high scale.
+- **High throughput**: See the optional
+  [10,000 jobs/s capacity test](docs/OPERATIONS.md#sustained-throughput-test)
+  and optional SQL throughput profiles in `crates/schedlock-postgres/profiles/`
+  and `crates/schedlock-mariadb/profiles/`.
 
-```sh
-cargo run -p schedlock --example operations
-```
+## Verification & CI
 
-## High throughput
-
-The optional [10,000 jobs/s capacity test](docs/OPERATIONS.md#sustained-throughput-test)
-checks durable completions over 60 seconds and includes drain time. It uses
-four static partitions, batched inserts, batched handler writes and batched
-completions. The optional SQL profiles trade slower administrative queries
-for less index maintenance. Standard migrations keep all indexes.
-
-## Production controls
-
-Use `PostgresStore::connect_verified(url, max_connections)` or
-`MariaDbStore::connect_verified(url, max_connections)` with a nonzero pool
-size and a trusted server certificate. The regular `connect` method honors
-the URL TLS policy. Both constructors check for read-only mode on connection
-and after at least one second of idle time. If a busy session becomes
-read-only, a store write can fail. The store retires that session.
-
-- Set `with_persistence_limits(write, drain)` to bound each final result and
-  the entire shutdown. Writes default to 30 seconds. The default drain covers
-  execution, cancellation grace, two store calls and final persistence
-  (340.1 seconds with default settings). Fatal persistence errors
-  stop admission and initiate drain. Reconcile uncertain effects by occurrence ID.
-- Use `store.get_by_key(&key)` and `store.list_queue(&route, handler, after, limit)`
-  for administration. Use `store.queue_stats(&route).await?.prometheus()` for
-  backlog, oldest due age, expired leases and dead letters.
-- With the `opentelemetry` feature, call `trigger.with_current_trace()` inside
-  the producer span to propagate trace context through storage and dispatch.
-- Apply migrations through 0008 before starting these workers. See the
-  [operations guide](docs/OPERATIONS.md) for deployment and rollback.
-
-## API compatibility
-
-The supported application interface is the `schedlock` facade. Before the first 0.1.0
-release, `Trigger`, `RetryPolicy` and `Update` became non-exhaustive. Migrate
-struct literals to constructors and builders. Custom stores must handle
-`Update::Permanent` and allow for future variants. The required `JobStore`
-methods retain their signatures.
-`AdminStore` is a separate extension for stores that support operations.
-New control and event enums are non-exhaustive. Include a wildcard arm in
-downstream matches. Keep database migrations in sequence. CI checks public
-API compatibility against the previous main revision or pull request base
-and upgrades populated databases from the original schema.
-
-## Verify
+Run the local Rust suite and Docker-backed Testcontainers checks:
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
+cargo test --locked -p schedlock-core --all-features --lib
 cargo test --locked -p schedlock-core --all-features --test contract --test resilience --test otel
+cargo test --locked --workspace --all-features --doc
 cargo test -p schedlock-postgres --test cluster -- --ignored
 cargo test -p schedlock-mariadb --test cluster -- --ignored
 ```
 
-The last two commands use Testcontainers and require Docker. They start
-isolated databases. CI runs the same suite on PostgreSQL 14 and 16 and
-MariaDB 10.6 and 11.4. It checks 100 distinct executions across ten schedulers,
-upgrades the original schema, isolates a corrupt row, and tests recovery,
-administration, retries and graceful shutdown.
+The last two commands require Docker and start isolated database containers.
+GitHub Actions runs:
 
-Pushes and pull requests run three jobs. The Rust job checks the API,
-dependencies and benchmarks. Each database job runs both versions, failover
-drills, capacity tests and Kubernetes tests. Only manual runs include the
-sustained 10,000 jobs/s test on both databases. The Kubernetes
-tests roll three pods, reduce the deployment to two pods and require at
-least 500 completed jobs/s. They report whether the two pods reach 1,000/s. See the
-[verification procedures](docs/OPERATIONS.md#verify-a-deployment).
+| Workflow / Job | Trigger | What it verifies |
+| --- | --- | --- |
+| `Rust, docs & security` | Push to `main`, PR, manual | Formatting, Clippy, feature matrix, rustdoc, core/doc tests, examples, throughput bench, `cargo-audit`, `cargo-semver-checks` |
+| `Core (macos-latest, windows-latest)` | Push to `main`, PR (code changes) | Cross-platform workspace compilation, core tests, and `once` example |
+| `Integration (postgres, mariadb)` | Push to `main`, PR (code changes) | PG 14 & 16 and MariaDB 10.6 & 11.4 cluster suites, `scripts/failover.sh`, burst/capacity drills, and 3-pod `kind` Kubernetes rolling upgrade & >=500/s gate (`scripts/multipod.sh`) |
+| `Sustained 10k` | Manual `workflow_dispatch` | Selectable backend (`all`, `postgres`, `mariadb`) verifying 10,000 durable completions/s over 60 seconds |
+| `Scheduled Security & Drift` | Weekly (Monday 06:00 UTC) | `cargo-audit` advisory check plus `stable` and `beta` toolchain checks |
+
+See the [verification procedures](docs/OPERATIONS.md#verify-a-deployment) for
+full reproduction steps.
+
+## Documentation & Compatibility
+
+| Guide | Covers |
+| --- | --- |
+| [Operations Guide](docs/OPERATIONS.md) | Migrations (`0001`–`0008`), multi-pod rollouts, outbox, limits, retention, metrics, failover, and capacity drills |
+| [Specification](docs/SPEC.md) | Delivery semantics, schedule rules, misfire policies, and logical schema contract |
+| [Security Review](SECURITY.md) | Trust boundaries, deployment hardening, and reviewed `cargo-audit` findings |
+| [Examples](crates/schedlock/examples) | `once.rs`, `replica.rs`, and `operations.rs` |
+
+**API compatibility:** The supported application interface is the `schedlock`
+facade. `Trigger`, `RetryPolicy`, `Update`, and new control/event enums are
+non-exhaustive—use constructors/builders and include wildcard match arms. Keep
+database migrations in numerical sequence; CI checks SemVer compatibility against
+the base revision and tests upgrades from the original `0001` schema.
+
+## License
+
+Licensed under the [MIT License](Cargo.toml).
