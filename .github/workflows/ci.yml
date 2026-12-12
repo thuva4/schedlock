@@ -81,3 +81,29 @@ jobs:
           cluster_name: schedlock
       - name: Test pod recovery and verify at least 500 jobs/s
         run: bash scripts/multipod.sh "$DB_BACKEND" schedlock
+
+  sustained:
+    name: ${{ matrix.backend }} sustained 10k
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [postgres, mariadb]
+    env:
+      DB_BACKEND: ${{ matrix.backend }}
+      SCHEDLOCK_10K: '1'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.backend }}
+          save-if: 'false'
+      - name: Record runner capacity
+        run: |
+          nproc
+          free -h
+          df -h .
+      - name: Verify 10,000 durable completions per second
+        run: cargo test --release --locked -p schedlock --all-features --test capacity -- --ignored --nocapture
