@@ -2051,7 +2051,7 @@ dependencies = [
  "jiff 1.1.1",
  "opentelemetry",
  "opentelemetry_sdk",
- "rand 0.9.5",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "thiserror",
