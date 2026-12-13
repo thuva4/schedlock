@@ -184,6 +184,32 @@ If your application manages migrations, skip `migrate()`. Apply the
 or the [MariaDB migration](crates/schedlock-mariadb/migrations/0001_initial.sql)
 once through your migration system. Each store exports the same SQL as `SCHEMA`.
 
+### PostgreSQL wakeups
+
+For queues that are often idle, enable notifications on every producer and
+attach a listener to each scheduler. This example uses the default queue.
+
+```rust
+let store = Arc::new(
+    PostgresStore::connect(&url).await?.with_wakeup_notifications(true),
+);
+let wakeup = store.wakeup("default")?;
+let config = Config {
+    poll_interval: std::time::Duration::from_secs(5),
+    ..Config::default()
+};
+let mut scheduler = Scheduler::new(store, config)?.with_wakeup(wakeup);
+```
+
+After an empty sweep, the scheduler waits for a notification, the earliest
+job deadline, or the five-second fallback, whichever comes first. A new
+future job can move the deadline forward. If a notification is lost, the
+fallback limits how long the scheduler sleeps. The default remains 250 ms.
+
+Each listener needs a direct or session-pooled connection. For static
+partitions, see the [replica example](crates/schedlock/examples/replica.rs).
+For dynamic partitions, use queue-wide notifications as shown above.
+
 ## Schedules, Timezones & Misfires
 
 Times are UTC with microsecond precision. `Trigger::once` accepts an instant,

@@ -61,8 +61,8 @@ impl PostgresStore {
         self
     }
 
-    /// Enable or disable PostgreSQL `NOTIFY` emissions after inserting triggers
-    /// for use with [`PostgresStore::wakeup`].
+    /// Notify [Self::wakeup] listeners after inserts (including future jobs),
+    /// dispatches, and administrative changes that can advance a deadline.
     #[must_use]
     pub fn with_wakeup_notifications(mut self, enabled: bool) -> Self {
         self.notify = if enabled {
@@ -256,6 +256,12 @@ impl PostgresWakeup {
         let bg_notify = notify.clone();
         let bg_cancel = cancel.clone();
         tokio::spawn(async move {
+            // Keep one permit if the scheduler is between waits (e.g. claiming).
+            // Also wake any other schedulers sharing this listener.
+            let wake = || {
+                bg_notify.notify_one();
+                bg_notify.notify_waiters();
+            };
             let mut backoff = Duration::from_millis(50);
             loop {
                 if bg_cancel.is_cancelled() {
@@ -265,13 +271,14 @@ impl PostgresWakeup {
                     && listener.listen(&channel).await.is_ok()
                 {
                     backoff = Duration::from_millis(50);
-                    bg_notify.notify_waiters();
+                    wake();
                     loop {
                         tokio::select! {
                             biased;
                             _ = bg_cancel.cancelled() => return,
-                            res = listener.recv() => match res {
-                                Ok(_) => bg_notify.notify_waiters(),
+                            res = listener.try_recv() => match res {
+                                // SQLx also returns Ok(None) after reconnecting.
+                                Ok(_) => wake(),
                                 Err(_) => break,
                             }
                         }
@@ -429,6 +436,32 @@ async fn write_locked(conn: &mut PgConnection, row: &Record) -> Result<()> {
 
 #[async_trait]
 impl JobStore for PostgresStore {
+    async fn idle_delay(&self, workers: &[Worker], fallback: Duration) -> Result<Duration> {
+        let Some(first) = workers.first() else {
+            return Ok(fallback);
+        };
+        let route = &first.route;
+        let partitions: Vec<i32> = workers
+            .iter()
+            .map(|w| i32::from(w.route.partition()))
+            .collect();
+        let sql: &str = if route.revision() == 1 {
+            &IDLE_REVISION_ONE
+        } else {
+            &IDLE_COMPATIBLE
+        };
+        let mut query = sqlx::query_as::<_, (Option<Timestamp>, Timestamp)>(sql)
+            .bind(route.queue())
+            .bind(partitions);
+        if route.revision() > 1 {
+            query = query.bind(i32::from(route.revision()));
+        }
+        let (next, now) = query.fetch_one(&self.pool).await.map_err(db_error)?;
+        Ok(next.map_or(fallback, |at| {
+            (at - now).to_std().unwrap_or_default().min(fallback)
+        }))
+    }
+
     fn supports_handler_batches(&self) -> bool {
         true
     }
@@ -465,9 +498,7 @@ impl JobStore for PostgresStore {
             Ok(())
         })
         .await?;
-        if row.available_at <= Utc::now() {
-            self.notify_queue("default", 0).await;
-        }
+        self.notify_queue("default", 0).await;
         Ok(())
     }
 
@@ -531,6 +562,24 @@ impl JobStore for PostgresStore {
 // Keep the literal predicate for the partial revision index, even on generic plans.
 static CLAIM_REVISION_ONE: LazyLock<String> = LazyLock::new(|| claim_sql("min_revision=1"));
 static CLAIM_COMPATIBLE: LazyLock<String> = LazyLock::new(|| claim_sql("min_revision<=$5"));
+static IDLE_REVISION_ONE: LazyLock<String> = LazyLock::new(|| idle_sql("min_revision=1"));
+static IDLE_COMPATIBLE: LazyLock<String> = LazyLock::new(|| idle_sql("min_revision<=$3"));
+
+// Probe the leading entry of each priority in the existing partial indexes.
+// One statement covers the entire sweep without locking or decoding any jobs.
+fn idle_sql(revision: &str) -> String {
+    format!(
+        "SELECT min(head.due_at), statement_timestamp()
+         FROM unnest($2::int[]) AS parts(part)
+         CROSS JOIN (VALUES (0),(1),(2),(3)) AS ranks(rank)
+         CROSS JOIN LATERAL (
+             SELECT due_at FROM schedlock_triggers
+             WHERE queue_name=$1 AND partition_id=parts.part AND priority=ranks.rank
+               AND {revision} AND due_at IS NOT NULL
+             ORDER BY due_at LIMIT 1
+         ) AS head"
+    )
+}
 
 // Each materialized probe locks only the slots left by higher priorities.
 // An outer LIMIT alone could lock an entire batch at every priority.
@@ -856,10 +905,14 @@ impl AdminStore for PostgresStore {
     }
 
     async fn administer(&self, id: Uuid, command: Command) -> Result<()> {
-        retry_write!(self, |conn| {
+        let destination = retry_write!(self, |conn| {
             self.administer_once(conn, id, command.clone()).await
         })
-        .await
+        .await?;
+        if let Some((queue, partition)) = destination {
+            self.notify_queue(&queue, partition).await;
+        }
+        Ok(())
     }
 
     async fn list(
@@ -953,7 +1006,7 @@ impl PostgresStore {
         conn: &mut PgConnection,
         id: Uuid,
         command: Command,
-    ) -> Result<()> {
+    ) -> Result<Option<(String, u16)>> {
         let mut tx = conn.begin().await.map_err(db_error)?;
         let key = id.to_string();
         let raw = sqlx::query("SELECT * FROM schedlock_triggers WHERE id = $1 FOR UPDATE")
@@ -1025,7 +1078,23 @@ impl PostgresStore {
         if self.history {
             log_event(&mut tx, &key, &event).await?;
         }
-        tx.commit().await.map_err(db_error)
+        let destination = if !matches!(self.notify, Notifications::Disabled)
+            && matches!(
+                event.kind,
+                EventKind::Resumed | EventKind::Replayed | EventKind::Rescheduled
+            ) {
+            Some((
+                raw.try_get("queue_name").map_err(db_error)?,
+                raw.try_get::<i32, _>("partition_id")
+                    .map_err(db_error)?
+                    .try_into()
+                    .map_err(SchedError::store)?,
+            ))
+        } else {
+            None
+        };
+        tx.commit().await.map_err(db_error)?;
+        Ok(destination)
     }
 }
 
@@ -1259,9 +1328,7 @@ impl ClusterStore for PostgresStore {
             Uuid::parse_str(&id).map_err(SchedError::store)
         })
         .await?;
-        if r.available_at <= Utc::now() {
-            self.notify_queue(route.queue(), route.partition()).await;
-        }
+        self.notify_queue(route.queue(), route.partition()).await;
         Ok(id)
     }
 
@@ -1276,7 +1343,7 @@ impl ClusterStore for PostgresStore {
             tx.commit().await.map_err(db_error)
         })
         .await?;
-        if rows.iter().any(|r| r.available_at <= Utc::now()) {
+        if !rows.is_empty() {
             self.notify_queue(route.queue(), route.partition()).await;
         }
         Ok(())

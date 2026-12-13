@@ -72,10 +72,9 @@ replicas. Test local schedules at transitions.
    Reserve caps for dependencies that require them. A cap bounds live
    leases. A stale process can still perform external work after losing its
    lease, so deduplicate each effect.
-   To minimize idle polling latency without increasing database QPS, attach a
-   push `Wakeup` source via `scheduler.with_wakeup(wakeup)` (for PostgreSQL,
-   enable `PostgresStore::with_wakeup_notifications(true)` and pass
-   `store.wakeup(queue)?`).
+   To wake idle schedulers, enable `with_wakeup_notifications(true)` on
+   PostgreSQL producers and attach `scheduler.with_wakeup(store.wakeup(queue)?)`
+   to consumers. Use the same notification mode on all producers and consumers.
 5. Use `ScheduleKey::new(namespace, job, trigger)` for shared schedules.
    The names are case-sensitive. The first valid registration owns the key,
    including its route and definition. Repeated calls return its ID. Check the
@@ -108,8 +107,22 @@ as batches fill and falls after a timeout. At the minimum target the writer
 sends a single entry immediately. Channel closure flushes pending entries.
 Failures and renewals use individual writes. A failed transaction can cause
 several retries. Use a lease duration comfortably above the store timeout.
-The scheduler polls immediately after receiving work, then doubles its idle
-delay with jitter up to the configured ceiling.
+The scheduler polls immediately after receiving work. Without a wakeup source
+it doubles the idle delay with jitter up to the configured ceiling.
+
+With PostgreSQL wakeups, each empty sweep adds one read across the worker's
+assigned partitions. The database clock and indexed `due_at` values determine
+the next run, retry, or lease expiry for the worker's revision. A notification
+or local completion interrupts the wait. If due work is locked or throttled,
+or the lookup fails, the scheduler retries with a short jittered delay.
+Claims still use the same locks, admission checks and leases.
+
+For mostly idle queues, start with `Config::poll_interval` set to five seconds.
+This also increases the initial backoff after a failed claim. Choose a shorter
+interval if a missed notification could make a job exceed its misfire grace.
+Notifications are best effort. Direct SQL writes and producers with notifications
+disabled rely on the fallback poll. Inserts, including future jobs, dispatches,
+resume, replay and reschedule operations can all wake consumers.
 
 ## Queue admission and isolation
 

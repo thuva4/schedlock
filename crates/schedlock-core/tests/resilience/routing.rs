@@ -151,3 +151,133 @@ async fn wakeup_interrupts_idle_polling() {
         .unwrap();
     assert!(started.elapsed() < Duration::from_millis(400));
 }
+
+fn timed_store() -> (Arc<MemoryStore>, Timestamp) {
+    let started = tokio::time::Instant::now();
+    let epoch = Utc::now();
+    let store =
+        MemoryStore::with_clock(move || epoch + started.elapsed()).with_retry_jitter(Jitter::None);
+    (Arc::new(store), epoch)
+}
+
+fn deadline_scheduler(store: Arc<MemoryStore>, wakeup: Arc<ChannelWakeup>) -> Scheduler {
+    Scheduler::new(
+        store,
+        Config {
+            poll_interval: 5 * SECOND,
+            ..Config::default()
+        },
+    )
+    .unwrap()
+    .with_wakeup(wakeup)
+}
+
+#[tokio::test(start_paused = true)]
+async fn earlier_deadline_interrupts_sleep_and_missed_wakeup_uses_fallback() {
+    let (store, now) = timed_store();
+    store
+        .insert(Trigger::once("later", now + 60 * SECOND))
+        .await
+        .unwrap();
+    let wakeup = Arc::new(ChannelWakeup::new());
+    let mut scheduler = deadline_scheduler(store.clone(), wakeup.clone());
+    let metrics = scheduler.metrics();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    scheduler.register("early", move |job| {
+        tx.send(job.id).unwrap();
+        async { Ok(()) }
+    });
+    let stop = CancellationToken::new();
+    let run = tokio::spawn(scheduler.run(stop.clone()));
+    sleep(SECOND).await;
+    assert!(metrics.prometheus().contains("schedlock_polls_total 1\n"));
+
+    let job = Trigger::once("early", now + 2 * SECOND);
+    let id = job.id;
+    store.insert(job).await.unwrap();
+    wakeup.notify_one();
+    sleep(SECOND / 2).await;
+    assert!(metrics.prometheus().contains("schedlock_polls_total 2\n"));
+    assert_eq!(timeout(SECOND, rx.recv()).await.unwrap(), Some(id));
+
+    // Let the completion persist and the next idle sweep finish.
+    sleep(SECOND / 2).await;
+    let job = Trigger::once("early", now);
+    let id = job.id;
+    store.insert(job).await.unwrap();
+    assert!(timeout(3 * SECOND, rx.recv()).await.is_err());
+    assert_eq!(timeout(2 * SECOND, rx.recv()).await.unwrap(), Some(id));
+    stop.cancel();
+    run.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_and_recurring_deadlines_replace_the_running_lease_deadline() {
+    let (store, now) = timed_store();
+    store
+        .insert(
+            Trigger::interval("tick", now, 2 * SECOND)
+                .with_retry(RetryPolicy::exponential(SECOND, SECOND).with_max_retries(1)),
+        )
+        .await
+        .unwrap();
+    let mut scheduler = deadline_scheduler(store, Arc::new(ChannelWakeup::new()));
+    let stop = CancellationToken::new();
+    let done = stop.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    scheduler.register("tick", move |job| {
+        tx.send(job.retries).unwrap();
+        if job.scheduled_at > now {
+            done.cancel();
+        }
+        async move {
+            // Let the scheduler observe the running lease before persistence.
+            sleep(Duration::from_millis(10)).await;
+            if job.retries == 0 && job.scheduled_at <= now {
+                return Err("retry".into());
+            }
+            Ok(())
+        }
+    });
+    timeout(3 * SECOND, scheduler.run(stop))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        [
+            rx.try_recv().unwrap(),
+            rx.try_recv().unwrap(),
+            rx.try_recv().unwrap()
+        ],
+        [0, 1, 0]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_sweep_uses_earliest_owned_partition_and_compatible_revision() {
+    let (store, now) = timed_store();
+    let route = Route::new("deadlines", 0, 1).unwrap();
+    store.declare_queue(&route, 0).await.unwrap();
+    for (partition, revision, seconds) in [(0, 1, 2), (1, 1, 4), (0, 2, 1), (2, 1, 1)] {
+        let target = Route::new(route.queue(), partition, revision).unwrap();
+        store
+            .insert_batch(&target, vec![Trigger::once("run", now + seconds * SECOND)])
+            .await
+            .unwrap();
+    }
+    let mut scheduler = deadline_scheduler(store.clone(), Arc::new(ChannelWakeup::new()))
+        .with_worker(Worker::new("pod", route).unwrap())
+        .with_dynamic_partitions(store, 2, 2)
+        .unwrap();
+    let stop = CancellationToken::new();
+    let done = stop.clone();
+    scheduler.register("run", move |_| {
+        done.cancel();
+        async { Ok(()) }
+    });
+    let metrics = scheduler.metrics();
+    let run = tokio::spawn(scheduler.run(stop));
+    sleep(SECOND + SECOND / 2).await;
+    assert!(metrics.prometheus().contains("schedlock_polls_total 2\n"));
+    timeout(SECOND, run).await.unwrap().unwrap().unwrap();
+}

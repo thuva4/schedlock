@@ -267,7 +267,8 @@ impl Scheduler {
         self
     }
 
-    /// Wake the idle polling loop immediately when notified.
+    /// Wake on notifications and consult [JobStore::idle_delay] after empty
+    /// sweeps. [Config::poll_interval] bounds the wait if a notification is lost.
     #[must_use]
     pub fn with_wakeup(mut self, wakeup: Arc<dyn Wakeup>) -> Self {
         self.wakeup = Some(wakeup);
@@ -426,6 +427,42 @@ impl Scheduler {
         }
     }
 
+    async fn idle_poll_at(
+        &self,
+        owned: &[Worker],
+        idle: Duration,
+        stop: &CancellationToken,
+    ) -> Instant {
+        let Some(wakeup) = &self.wakeup else {
+            return Instant::now() + Jitter::Equal.sample(idle);
+        };
+        let workers = if owned.is_empty() {
+            std::slice::from_ref(&self.worker)
+        } else {
+            owned
+        };
+        let fallback = self.config.poll_interval;
+        let started = Instant::now();
+        let hint = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Instant::now(),
+            _ = wakeup.notified() => return Instant::now(),
+            result = tokio::time::timeout(
+                self.resilience.store_timeout.min(fallback),
+                self.store.idle_delay(workers, fallback),
+            ) => result,
+        };
+        // A deadline is relative to the store clock. Include the round trip
+        // in the sleep budget, and let the claim recheck eligibility.
+        if let Ok(Ok(delay)) = hint
+            && !delay.is_zero()
+        {
+            return started + delay.min(fallback);
+        }
+        // Contention and unavailable hints need short, jittered retries.
+        Instant::now() + Jitter::Equal.sample(idle.min(Duration::from_millis(250)))
+    }
+
     async fn run_inner(self, stop: CancellationToken) -> Result<()> {
         if self
             .outbox
@@ -461,6 +498,7 @@ impl Scheduler {
         let mut failure = None;
         let mut next_poll = Instant::now();
         let mut backoff = self.config.poll_interval;
+        let mut backing_off = false;
         let mut idle = Duration::ZERO;
         let cap = self.resilience.max_poll_backoff.max(backoff);
         let mut owned_partitions: Vec<Worker> = Vec::new();
@@ -484,6 +522,12 @@ impl Scheduler {
                 Some(result) = workers.join_next(), if !workers.is_empty() => {
                     collect(result, &mut failure);
                     if failure.is_some() { break; }
+                    // Persistence can bring a retry or recurring run forward,
+                    // or free a queue slot while the poller is asleep.
+                    if self.wakeup.is_some() && !backing_off {
+                        next_poll = Instant::now();
+                        empty_polls = 0;
+                    }
                 }
                 _ = sleep_until(next_rebalance), if self.dynamic_partitions.is_some() => {
                     let dp = self.dynamic_partitions.as_ref().unwrap();
@@ -502,6 +546,7 @@ impl Scheduler {
                     .and_then(|r| r);
                     match res {
                         Ok(leases) => {
+                            empty_polls = 0;
                             owned_partitions.clear();
                             for lease in leases {
                                 let route = Route::new(
@@ -517,7 +562,7 @@ impl Scheduler {
                                 self.metrics.store_recovered();
                             }
                             next_rebalance = Instant::now() + self.config.heartbeat_interval;
-                            if !owned_partitions.is_empty() && next_poll > Instant::now() {
+                            if !backing_off && !owned_partitions.is_empty() && next_poll > Instant::now() {
                                 next_poll = Instant::now();
                             }
                         }
@@ -537,7 +582,7 @@ impl Scheduler {
                         }
                     }
                 }
-                _ = wait_wakeup(self.wakeup.as_deref()), if can_poll && self.wakeup.is_some() && next_poll > now => {
+                _ = wait_wakeup(self.wakeup.as_deref()), if can_poll && !backing_off && self.wakeup.is_some() && next_poll > now => {
                     idle = Duration::ZERO;
                     next_poll = Instant::now();
                 }
@@ -587,6 +632,7 @@ impl Scheduler {
                     }
                     match batch {
                         Ok(claims) => {
+                            backing_off = false;
                             backoff = self.config.poll_interval;
                             // Apply idle backoff only after one full empty sweep.
                             if claims.is_empty() {
@@ -602,7 +648,11 @@ impl Scheduler {
                             idle = if claims.is_empty() {
                                 idle.saturating_mul(2).max(Duration::from_millis(1)).min(backoff)
                             } else {Duration::ZERO};
-                            next_poll = Instant::now() + Jitter::Equal.sample(idle);
+                            next_poll = if claims.is_empty() {
+                                self.idle_poll_at(&owned_partitions, idle, &stop).await
+                            } else {
+                                Instant::now()
+                            };
                             for (claim, trace_context) in claims {
                                 let handler = self.handlers.get(&claim.job.handler).cloned();
                                 if self.strict_handlers && handler.is_none() && self.outbox.is_none() {
@@ -649,6 +699,8 @@ impl Scheduler {
                         }
                         Err(err) => {
                             self.metrics.store_error();
+                            backing_off = true;
+                            empty_polls = 0;
                             backoff = backoff.saturating_mul(2).min(cap);
                             let delay = Jitter::Equal.sample(backoff);
                             error!(code=err.diagnostic_code(), ?delay, "claim failed, backing off");

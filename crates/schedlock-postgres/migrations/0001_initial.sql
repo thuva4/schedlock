@@ -40,6 +40,8 @@ CREATE TABLE schedlock_triggers (
 CREATE UNIQUE INDEX schedlock_registered ON schedlock_triggers (registration)
     WHERE registration IS NOT NULL;
 
+-- Claims and idle deadline lookups share this ordering. Each priority
+-- has its own first due_at, including retry times and lease expirations.
 CREATE INDEX schedlock_due ON schedlock_triggers (queue_name, partition_id, priority, due_at, id)
     INCLUDE (min_revision)
     WHERE due_at IS NOT NULL;

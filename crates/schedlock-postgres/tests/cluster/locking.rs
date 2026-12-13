@@ -215,3 +215,120 @@ async fn independent_partition_rebalance() {
         .await
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Docker"]
+async fn queue_wakeup_replaces_a_later_deadline() {
+    let db = Database::ready().await;
+    let publisher = db.store.as_ref().clone().with_wakeup_notifications(true);
+    let listener = db.store.wakeup("default").unwrap();
+    let limit = Duration::from_secs(5);
+    tokio::time::timeout(limit, listener.notified())
+        .await
+        .unwrap();
+    let later = Trigger::once("run", Utc::now() + Duration::from_secs(90));
+    let id = later.id;
+    publisher.insert(later).await.unwrap();
+    // No waiter during the insert. A future job must still leave a wakeup.
+    tokio::time::timeout(limit, listener.notified())
+        .await
+        .unwrap();
+
+    let mut scheduler = Scheduler::new(
+        db.store.clone(),
+        Config {
+            poll_interval: Duration::from_secs(30),
+            ..Config::default()
+        },
+    )
+    .unwrap()
+    .with_wakeup(listener);
+    let stop = CancellationToken::new();
+    let done = stop.clone();
+    scheduler.register("run", move |job| {
+        assert_eq!(job.id, id);
+        assert!(Utc::now() >= job.scheduled_at);
+        done.cancel();
+        async { Ok(()) }
+    });
+    let health = scheduler.health();
+    let run = tokio::spawn(scheduler.run(stop));
+    tokio::time::timeout(limit, async {
+        while !health.is_ready() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let earlier = Utc::now() + Duration::from_millis(300);
+        publisher
+            .administer(id, Command::Reschedule(Schedule::Once(earlier)))
+            .await
+            .unwrap();
+        run.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        db.store.get(id).await.unwrap().unwrap().state,
+        State::Completed
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Docker"]
+async fn deadlines_follow_route_priority_control_and_lease_expiry() {
+    let db = Database::ready().await;
+    let store = db.store;
+    let fallback = Duration::from_secs(120);
+    let route = |part, rev| Route::new("deadline", part, rev).unwrap();
+    let worker = |part, rev| Worker::new("pod", route(part, rev)).unwrap();
+    let workers = [worker(0, 1), worker(1, 1)];
+    store.declare_queue(&route(0, 1), 0).await.unwrap();
+    let now = store.retention_time().await.unwrap();
+    for (part, rev) in [(2, 1), (1, 2)] {
+        store
+            .insert_batch(&route(part, rev), vec![Trigger::once("other", now)])
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        store.idle_delay(&workers, fallback).await.unwrap(),
+        fallback
+    );
+    assert!(
+        store
+            .idle_delay(&[worker(1, 2)], fallback)
+            .await
+            .unwrap()
+            .is_zero()
+    );
+    let early = Trigger::once("early", now + Duration::from_secs(30)).with_priority(Priority::Low);
+    let id = early.id;
+    store.insert_batch(&route(0, 1), vec![early]).await.unwrap();
+    store
+        .insert_batch(
+            &route(1, 1),
+            vec![
+                Trigger::once("late", now + Duration::from_secs(90))
+                    .with_priority(Priority::Critical),
+            ],
+        )
+        .await
+        .unwrap();
+    let delay = store.idle_delay(&workers, fallback).await.unwrap();
+    assert!((20..=30).contains(&delay.as_secs()), "{delay:?}");
+    store.administer(id, Command::Pause).await.unwrap();
+    let delay = store.idle_delay(&workers, fallback).await.unwrap();
+    assert!((80..=90).contains(&delay.as_secs()), "{delay:?}");
+    store
+        .insert_batch(&route(0, 1), vec![Trigger::once("active", now)])
+        .await
+        .unwrap();
+    let lease = store
+        .claim_for(&workers[0], 1, Duration::from_secs(60))
+        .await
+        .unwrap()[0]
+        .lease;
+    let delay = store.idle_delay(&workers, fallback).await.unwrap();
+    assert!((50..=60).contains(&delay.as_secs()), "{delay:?}");
+    store.complete_trigger(lease).await.unwrap();
+}

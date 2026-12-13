@@ -300,6 +300,15 @@ pub trait JobStore: Send + Sync + 'static {
     /// # Errors
     /// Returns an error on invalid timing or a failed transaction.
     async fn claim_due_triggers(&self, limit: u32, ttl: Duration) -> Result<Vec<Claim>>;
+    /// Suggest a sleep after an empty sweep with push wakeups enabled. Workers
+    /// share a queue and revision. Use the store clock, return `fallback` for
+    /// an empty queue and zero for overdue work or unsupported lookups. Zero
+    /// selects adaptive polling so locked or throttled jobs cannot cause a spin.
+    /// # Errors
+    /// Return storage errors. The scheduler can still poll without this hint.
+    async fn idle_delay(&self, _workers: &[Worker], _fallback: Duration) -> Result<Duration> {
+        Ok(Duration::ZERO)
+    }
     /// The default implementation supports only the default route.
     /// # Errors
     /// Rejects unsupported routes and propagates claim errors.
@@ -438,6 +447,29 @@ impl MemoryStore {
 
 #[async_trait]
 impl JobStore for MemoryStore {
+    async fn idle_delay(&self, workers: &[Worker], fallback: Duration) -> Result<Duration> {
+        let data = self.data.lock().await;
+        let now = truncate((self.clock)());
+        let next = data
+            .rows
+            .values()
+            .filter_map(|(row, control)| {
+                let due = row.due_at()?;
+                let route = &data.routes[&row.trigger.id];
+                (*control == Control::Active
+                    && workers.iter().any(|worker| {
+                        worker.route.queue() == route.queue()
+                            && worker.route.partition() == route.partition()
+                            && worker.route.revision() >= route.revision()
+                    }))
+                .then_some(due)
+            })
+            .min();
+        Ok(next.map_or(fallback, |at| {
+            (at - now).to_std().unwrap_or_default().min(fallback)
+        }))
+    }
+
     fn supports_handler_batches(&self) -> bool {
         true
     }
