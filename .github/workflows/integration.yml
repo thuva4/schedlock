@@ -1,6 +1,7 @@
 name: Database tests
 
 on:
+  workflow_call:
   push:
     branches: [main]
     paths-ignore: ['**/*.md']

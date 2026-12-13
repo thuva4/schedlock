@@ -69,7 +69,7 @@ flowchart LR
   lease caps (`declare_queue`), four priority tiers (`Critical`, `High`,
   `Normal`, `Low`), static routing or elastic `with_dynamic_partitions`, and
   rolling-upgrade `revision` gating.
-- **Resilience & protection** — Exponential retry backoff with uniform jitter,
+- **Resilience & protection** — Exponential retry backoff with equal jitter by default,
   `JobError::Permanent` vs `JobError::Transient`, per-handler concurrency/spacing
   limits and circuit breakers (`limit_handler`), `with_strict_handlers()`, and
   bounded shutdown/persistence budgets.
@@ -92,10 +92,14 @@ flowchart LR
 
 ## Quickstart
 
-### 1. Add the dependency
+### 1. Add the dependencies
+
+Use Rust 1.94 or later. The example uses Tokio's multi-threaded runtime.
 
 ```toml
 [dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
 # In-memory store only:
 schedlock = "0.2"
 
@@ -130,7 +134,9 @@ async fn main() -> Result<()> {
 }
 ```
 
-With stable Rust installed, run the [one-shot example](crates/schedlock/examples/once.rs):
+Save the code as `src/main.rs` in a new Rust application and run `cargo run`.
+
+From a clone of this repository, run the [one-shot example](crates/schedlock/examples/once.rs):
 
 ```sh
 cargo run -p schedlock --example once
@@ -357,7 +363,7 @@ Each workflow also supports a manual run from GitHub Actions.
 
 | Workflow | Automatic trigger | Checks |
 | --- | --- | --- |
-| [CI](.github/workflows/ci.yml) | Pull requests and pushes to `main` | Formatting, Clippy, rustdoc, workspace tests, doctests and examples |
+| [CI](.github/workflows/ci.yml) | Pull requests and pushes to `main` | Formatting, Clippy, rustdoc, workspace tests, doctests, examples, the standalone Quickstart and capacity report tests |
 | [Database tests](.github/workflows/integration.yml) | Code changes on pull requests and `main` | PostgreSQL 14 and 16, MariaDB 10.6 and 11.4 |
 | [Compatibility](.github/workflows/compatibility.yml) | Code changes on pull requests and `main` | Feature combinations and public API changes. Pushes to `main` also test Linux ARM64, macOS and Windows. |
 | [Nightly tests](.github/workflows/nightly.yml) | Daily at 02:17 UTC | 10,000 randomized cases per property and concurrency stress tests on memory, PostgreSQL and MariaDB |
@@ -366,7 +372,12 @@ Each workflow also supports a manual run from GitHub Actions.
 | [Mutation tests](.github/workflows/mutations.yml) | Mondays at 03:00 UTC | Test whether changes to scheduling and lease logic cause test failures |
 | [Recovery drills](.github/workflows/recovery.yml) | Mondays at 04:00 UTC | Database failover, Kubernetes rolling upgrades and pod recovery |
 | [Benchmarks](.github/workflows/benchmarks.yml) | Tags matching `v*` | In-memory throughput, SQL load, bursts, sustained 10,000 jobs/s and Kubernetes capacity |
-| [Release](.github/workflows/release.yml) | Tags matching `v*` | Verify the version and publish to crates.io. Manual runs use `--dry-run`. |
+| [Release](.github/workflows/release.yml) | Tags matching `v*` | Run workspace and database tests and verify packaging. Only matching version tags publish to crates.io. |
+
+To check a release candidate before tagging, run **Release** manually on the
+candidate branch. This runs `make check`, tests both SQL backends and runs
+`cargo publish --workspace --dry-run --locked`. Only a matching version tag
+can start the publishing job and request crates.io credentials.
 
 Benchmarks run independently of publishing. The Actions run contains a summary
 and downloadable results for each benchmark. Select a suite and backend in

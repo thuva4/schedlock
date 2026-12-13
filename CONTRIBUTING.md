@@ -2,9 +2,11 @@
 
 ## Before you open a pull request
 
-Use stable Rust with `rustfmt` and Clippy. Run `make check` from the repository
-root. This runs the same formatting, lint, documentation, workspace tests and
-examples as the CI workflow. It does not require Docker.
+Use stable Rust with `rustfmt`, Clippy and Python 3. Run `make check` from the
+repository root. This runs formatting, lint, documentation, workspace tests,
+examples and the capacity report tests without Docker. It also runs the README
+Quickstart as a separate application so the workspace's dev-dependencies cannot
+hide a missing dependency.
 
 - Add a test for each new behaviour. For each bug fix, include a regression
   test that fails before the fix and passes afterwards.

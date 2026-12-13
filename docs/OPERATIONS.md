@@ -20,8 +20,12 @@ in the old schema until you have exported it and tested the transfer.
    table and SELECT and INSERT on the history table. Grant PostgreSQL sequence
    USAGE for history inserts. Grant SELECT on `schedlock_queues` and the UPDATE
    privilege needed for locking reads. Queue provisioning also needs INSERT.
-   MariaDB workers need SELECT on `schedlock_queue_guards`. Give retention
-   jobs DELETE access separately. Restrict administration in the application.
+   MariaDB workers need SELECT on `schedlock_queue_guards`. Workers using
+   dynamic partition assignment also need SELECT, INSERT, UPDATE and DELETE
+   on `schedlock_partitions` to acquire, renew and release assignments.
+   Static workers do not need these partition grants. Give retention jobs
+   DELETE access on triggers and history separately. Restrict administration
+   in the application.
 4. Start one worker and submit a one-shot job. With history enabled, verify
    that a Claimed event precedes Succeeded. Then start the remaining replicas.
 5. Back up the scheduler tables and migration history. Verify that you can

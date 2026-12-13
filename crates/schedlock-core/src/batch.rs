@@ -12,7 +12,8 @@ pub struct AdaptiveBatch {
 
 impl AdaptiveBatch {
     /// Set the maximum coalescing window after the first receive.
-    /// A zero window drains only the entries already available.
+    /// A zero window or a deadline outside the clock's range drains only
+    /// the entries already available.
     pub fn new(window: Duration) -> Self {
         Self { target: 16, window }
     }
@@ -31,7 +32,9 @@ impl AdaptiveBatch {
         if count == 1 && self.target == 16 {
             return count;
         }
-        let deadline = Instant::now() + self.window;
+        let Some(deadline) = Instant::now().checked_add(self.window) else {
+            return count;
+        };
         while count < self.target && Instant::now() < deadline {
             match tokio::time::timeout_at(deadline, rx.recv_many(output, LIMIT - count)).await {
                 Ok(0) | Err(_) => break,
@@ -51,6 +54,19 @@ impl AdaptiveBatch {
 mod tests {
     use super::*;
     use tokio::sync::mpsc;
+
+    #[tokio::test(start_paused = true)]
+    async fn unrepresentable_window_flushes_queued_items() {
+        let (tx, mut rx) = mpsc::channel(4);
+        tx.try_send(1).unwrap();
+        tx.try_send(2).unwrap();
+        let mut output = Vec::new();
+        let mut writer = AdaptiveBatch::new(Duration::MAX);
+        let start = Instant::now();
+        assert_eq!(writer.receive(&mut rx, &mut output).await, 2);
+        assert_eq!(output, [1, 2]);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn burst_grows_then_returns_to_idle() {

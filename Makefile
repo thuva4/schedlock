@@ -1,6 +1,8 @@
 .PHONY: check fmt lint docs test examples
 
 check: fmt lint docs test examples
+	python3 -B scripts/test_capacity_report.py
+	python3 scripts/check_quickstart.py
 
 fmt:
 	cargo fmt --all -- --check
