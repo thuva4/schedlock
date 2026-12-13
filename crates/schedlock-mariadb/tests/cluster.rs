@@ -7,6 +7,8 @@ use testcontainers::{GenericImage, ImageExt, core::IntoContainerPort, runners::A
 mod locking;
 #[path = "cluster/migrations.rs"]
 mod migrations;
+#[path = "cluster/profile.rs"]
+mod profile;
 
 struct Database {
     _container: testcontainers::ContainerAsync<GenericImage>,

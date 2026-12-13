@@ -7,6 +7,8 @@ use testcontainers::{GenericImage, ImageExt, core::IntoContainerPort, runners::A
 mod locking;
 #[path = "cluster/migrations.rs"]
 mod migrations;
+#[path = "cluster/profile.rs"]
+mod profile;
 
 struct Database {
     _container: testcontainers::ContainerAsync<GenericImage>,
@@ -220,4 +222,43 @@ async fn sustained_load() {
     };
     let db = Database::ready().await;
     conformance::sustained_load(db.store, Duration::from_secs(seconds.parse().unwrap())).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn throughput_profile_round_trip() {
+    let db = Database::ready().await;
+    let target = "SELECT COALESCE('fillfactor=50' = ANY(reloptions), false)
+                  FROM pg_class WHERE oid='schedlock_triggers'::regclass";
+    for (sql, enabled) in [
+        (schedlock_postgres::THROUGHPUT_PROFILE, true),
+        (include_str!("../profiles/restore.sql"), false),
+    ] {
+        sqlx::raw_sql(sql).execute(&db.pool).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, bool>(target)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap(),
+            enabled
+        );
+        let job =
+            Trigger::once("profile", Utc::now() - Duration::from_secs(1)).payload("x".repeat(1024));
+        let id = job.id;
+        db.store.insert(job.clone()).await.unwrap();
+        let claim = db
+            .store
+            .claim_due_triggers(1, Duration::from_secs(30))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(claim.job.id, id);
+        assert_eq!(claim.job.payload, job.payload);
+        db.store.complete_trigger(claim.lease).await.unwrap();
+        assert_eq!(
+            db.store.get(id).await.unwrap().unwrap().trigger.payload,
+            job.payload
+        );
+    }
 }

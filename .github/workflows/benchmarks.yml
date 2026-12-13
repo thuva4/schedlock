@@ -10,7 +10,7 @@ on:
         description: Benchmark suite
         type: choice
         default: all
-        options: [all, core, load, capacity, sustained, kubernetes]
+        options: [all, core, load, capacity, sustained, profile, kubernetes]
       backend:
         description: Database backend for SQL benchmarks
         type: choice
@@ -103,6 +103,18 @@ jobs:
       - name: Report sustained throughput diagnostics
         if: always() && matrix.suite == 'sustained' && hashFiles('diagnostics/phase.txt') != ''
         run: python3 scripts/capacity_report.py diagnostics | tee diagnostics/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Profile database writes and claim CPU
+        if: ${{ !cancelled() && (matrix.suite == 'profile' || matrix.suite == 'sustained') }}
+        run: |
+          cargo test --release --locked -p "schedlock-$DB_BACKEND" --test cluster -- --ignored --exact profile::measure --nocapture | tee profile.log
+          sed -n 's/^profile,//p' profile.log > profile.csv
+          test -s profile.csv
+          {
+            echo "### $DB_BACKEND database profile"
+            echo '```csv'
+            cat profile.csv
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Create disposable kind cluster
         if: matrix.suite == 'kubernetes'
         uses: helm/kind-action@v1
@@ -119,3 +131,5 @@ jobs:
             runner.md
             results.txt
             diagnostics/
+            profile.csv
+            profile.log
