@@ -19,7 +19,8 @@ use tokio::sync::Notify;
 pub use sqlx;
 
 /// Optional SQL for a dedicated high-throughput database after migration 0008.
-/// Reduces index maintenance at the cost of slower administration queries.
+/// Reduces index maintenance and reserves page space for same-page updates.
+/// Pending rows can occupy more pages and administration queries can slow down.
 /// Apply separately during provisioning, before starting workers.
 pub const THROUGHPUT_PROFILE: &str = include_str!("../profiles/throughput.sql");
 

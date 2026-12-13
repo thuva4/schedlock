@@ -578,6 +578,29 @@ SCHEDLOCK_10K=1 DB_BACKEND=mariadb cargo test --release --locked -p schedlock --
 python3 scripts/capacity_report.py "$SCHEDLOCK_DIAGNOSTICS"
 ```
 
+### Profile database work in isolation
+
+Select `profile` in the GitHub **Benchmarks** workflow to run the database
+profiles without the sustained load. The `sustained` jobs also run them in
+fresh containers after the load test, even if the throughput check fails.
+Each job publishes `profile.csv` and the test log with its artifacts.
+
+The PostgreSQL comparison uses two fresh databases with the same indexes.
+The previous layout uses the default fillfactor. The current layout uses 50.
+Each processes 8,192 one-shot jobs in batches of 128. Each job has a 1 KiB
+payload and two history events. The test measures the change in the
+cluster's WAL insert position from the first insert through the final
+completion. It also reports trigger table and index sizes. Compare bytes
+per job across the two layouts. Background writes can affect the totals.
+
+The MariaDB profile uses a single database session for each batch size.
+After warm-up, it profiles ten claims of 32 jobs and ten claims of 128 jobs.
+It reports mean server CPU time (user plus system) and elapsed time in
+microseconds for selection, lease updates, history inserts and commit.
+These measurements exclude the Rust client and the rest of the workload.
+Compare them with the sustained run's end-to-end claim latency. The
+profiler itself adds overhead, and server activity can affect CPU samples.
+
 ### Reproduce the load
 
 To reproduce the workload, use these settings.
@@ -603,8 +626,15 @@ history. Check index requirements before each subsequent upgrade.
 
 | Backend | Optional profile | Trade-off | Restore default indexes |
 | --- | --- | --- | --- |
-| PostgreSQL | [Apply](../crates/schedlock-postgres/profiles/throughput.sql) | Slower queue and handler pagination | [Restore](../crates/schedlock-postgres/profiles/restore.sql) |
+| PostgreSQL | [Apply](../crates/schedlock-postgres/profiles/throughput.sql) | Slower queue and handler pagination, more space for pending rows | [Restore](../crates/schedlock-postgres/profiles/restore.sql) |
 | MariaDB | [Apply](../crates/schedlock-mariadb/profiles/throughput.sql) | Slower queue, handler, state and dead-letter queries | [Restore](../crates/schedlock-mariadb/profiles/restore.sql) |
+
+The PostgreSQL profile sets the trigger table's `fillfactor` to 50. New
+inserts leave room for the claim and completion updates on the same page.
+This can reduce WAL when the job definition stays unchanged. A queue with
+many future jobs can use more pages before workers claim them. Changing
+the setting does not repack existing rows. The restore script resets the
+fillfactor to the table default. Record and reapply any custom setting.
 
 These settings target short, batchable jobs. Test actual handlers and
 replication latency before sizing a deployment. At 10,000 one-shots/s

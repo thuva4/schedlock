@@ -370,7 +370,10 @@ Each workflow also supports a manual run from GitHub Actions.
 
 Benchmarks run independently of publishing. The Actions run contains a summary
 and downloadable results for each benchmark. Select a suite and backend in
-**Benchmarks** to repeat a measurement without creating a release.
+**Benchmarks** to repeat a measurement without creating a release. The
+[`profile` suite](docs/OPERATIONS.md#profile-database-work-in-isolation)
+measures PostgreSQL WAL bytes per job and MariaDB claim CPU time.
+The `sustained` suite also runs these profiles.
 
 See the [verification procedures](docs/OPERATIONS.md#verify-a-deployment) for
 full reproduction steps.
