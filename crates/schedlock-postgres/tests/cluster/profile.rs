@@ -20,7 +20,9 @@ async fn measure() {
     );
     // The sustained workload is highly compressible. Also compare the same
     // 1 KiB of hex data across layouts to exercise out-of-line storage.
-    let hex: String = (0..32).map(|_| Uuid::new_v4().simple().to_string()).collect();
+    let hex: String = (0..32)
+        .map(|_| Uuid::new_v4().simple().to_string())
+        .collect();
     let repeated = "x".repeat(1024);
     for (layout, payload) in [
         ("postgres_default", &repeated),
