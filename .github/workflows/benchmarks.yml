@@ -121,10 +121,15 @@ jobs:
           cargo test --release --locked -p "schedlock-$DB_BACKEND" --test cluster -- --ignored --exact profile::measure --nocapture | tee profile.log
           sed -n 's/^profile,//p' profile.log > profile.csv
           test -s profile.csv
+          if [[ "$DB_BACKEND" == mariadb ]]; then
+            sed -n 's/^uuid,//p' profile.log > uuid.csv
+            test -s uuid.csv
+          fi
           {
             echo "### $DB_BACKEND database profile"
             echo '```csv'
             cat profile.csv
+            if [[ -f uuid.csv ]]; then cat uuid.csv; fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Create disposable kind cluster
@@ -144,4 +149,5 @@ jobs:
             results.txt
             diagnostics/
             profile.csv
+            uuid.csv
             profile.log
