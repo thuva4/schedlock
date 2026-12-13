@@ -21,6 +21,7 @@ schedlock-postgres = { workspace = true, optional = true }
 schedlock-mariadb = { workspace = true, optional = true }
 
 [dev-dependencies]
+async-trait.workspace = true
 tokio.workspace = true
 testcontainers.workspace = true
 

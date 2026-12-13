@@ -543,6 +543,43 @@ time to observe the count. The test verifies all 720,000 occurrence keys,
 their scheduled times, completed states and single deliveries. A separate
 crash drill checks recovery after a committed effect. History stays enabled.
 
+### Diagnose a missed throughput target
+
+The sustained GitHub job publishes a summary and a `diagnostics/` directory
+in its artifact, including when the throughput assertion fails. The summary
+excludes the crash drill and covers the load and drain phases. Use
+`phase.txt` for the start time in Unix microseconds, job count and load duration.
+
+- `queue.csv` shows jobs and batches per second, mean transaction times,
+  outstanding jobs, unclaimed jobs and jobs in flight. These estimates use
+  client acknowledgements. They can differ slightly from a database snapshot.
+- `batches-*.csv` records each successful nonempty submission, claim, handler
+  effect and completion batch. Latency includes connection acquisition, query
+  execution, retries and commit. Use the p95 and p99 values in `summary.md`
+  to find slow operations.
+- `host.csv` reports CPU use, I/O wait, CPU steal time, disk throughput and
+  mean read and write latency per interval across Linux block devices. These
+  counters include all processes on the runner. `host.txt` has the raw samples.
+- `database.csv` samples lock waiters, deadlocks and WAL or redo bytes each
+  second. PostgreSQL also reports I/O waiters. MariaDB reports cumulative
+  row lock waits and wait time in milliseconds. Blank fields are unavailable.
+  Sampling can miss brief waits.
+
+Compare the first 60 seconds with the drain period. If the queue grows,
+check which batch latencies rise alongside CPU use, disk latency or lock
+waits. High throughput alone does not establish disk saturation.
+
+To collect the same diagnostics on Linux, use a fresh absolute directory
+per run. For example, run this from the repository root with Docker available.
+
+```sh
+export SCHEDLOCK_DIAGNOSTICS="$(mktemp -d)"
+SCHEDLOCK_10K=1 DB_BACKEND=mariadb cargo test --release --locked -p schedlock --all-features --test capacity -- --ignored --nocapture
+python3 scripts/capacity_report.py "$SCHEDLOCK_DIAGNOSTICS"
+```
+
+### Reproduce the load
+
 To reproduce the workload, use these settings.
 
 - Send batches of 120 one-shot jobs with 1 KiB payloads using `insert_batch`.

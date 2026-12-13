@@ -19,7 +19,11 @@ impl Ledger {
         tokio::spawn(async move {
             let mut batch = Vec::with_capacity(128);
             while rx.recv_many(&mut batch, 128).await > 0 {
+                let start = tokio::time::Instant::now();
                 let result = write(&db, worker, &batch).await.map_err(|e| e.to_string());
+                if result.is_ok() {
+                    super::diagnostics::record("effect", batch.len(), start);
+                }
                 for entry in batch.drain(..) {
                     let _ = entry.ack.send(result.clone());
                 }

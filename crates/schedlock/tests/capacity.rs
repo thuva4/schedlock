@@ -27,6 +27,9 @@ macro_rules! with_pool {
     };
 }
 
+#[path = "capacity/diagnostics.rs"]
+mod diagnostics;
+
 #[path = "capacity/ledger.rs"]
 mod ledger;
 
@@ -213,7 +216,7 @@ async fn worker(url: String, number: i32) {
     };
     let route = Route::new("default", partition, 1).unwrap();
     let mut scheduler = Scheduler::new(
-        db.store(),
+        diagnostics::worker_store(&db),
         Config {
             concurrency: if high_rate() { 256 } else { 32 },
             poll_interval: Duration::from_millis(5),
@@ -325,6 +328,7 @@ async fn phase(db: &Database, rate: usize, seconds: usize) {
     let clock = Utc::now().timestamp_micros();
     let start = Instant::now();
     let end = start + duration;
+    let sampler = diagnostics::sample(db, clock, total, seconds);
     let mut submissions = JoinSet::new();
     let mut expected = HashMap::with_capacity(total);
     let mut accepted = 0_usize;
@@ -356,6 +360,7 @@ async fn phase(db: &Database, rate: usize, seconds: usize) {
         let store = store.clone();
         submissions.spawn(async move {
             let count = jobs.len();
+            let submitted = Instant::now();
             if batch_size == 1 {
                 store
                     .insert(jobs.pop().unwrap())
@@ -369,7 +374,9 @@ async fn phase(db: &Database, rate: usize, seconds: usize) {
                     .await
                     .expect("batch submission failed");
             }
-            if Instant::now() <= end { count } else { 0 }
+            let on_time = Instant::now() <= end;
+            diagnostics::record("submit", count, submitted);
+            if on_time { count } else { 0 }
         });
     }
     while let Some(ack) = submissions.join_next().await {
@@ -396,6 +403,12 @@ async fn phase(db: &Database, rate: usize, seconds: usize) {
         sleep(TICK).await;
     }
     let elapsed = start.elapsed().as_secs_f64();
+    if let Some(task) = sampler {
+        task.abort();
+        if let Err(error) = task.await {
+            assert!(error.is_cancelled(), "diagnostics failed: {error}");
+        }
+    }
     let mut lag = Vec::with_capacity(total);
     let mut workers = HashSet::new();
     for (id, due, started, attempts, worker, state) in db.effects(clock).await {

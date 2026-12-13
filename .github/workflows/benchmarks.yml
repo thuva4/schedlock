@@ -93,7 +93,16 @@ jobs:
         if: matrix.suite == 'capacity' || matrix.suite == 'sustained'
         env:
           SCHEDLOCK_10K: ${{ matrix.suite == 'sustained' && '1' || '0' }}
-        run: cargo test --release --locked -p schedlock --all-features --test capacity -- --ignored --nocapture | tee results.txt
+        run: |
+          if [[ "$SCHEDLOCK_10K" == 1 ]]; then
+            python3 -B scripts/test_capacity_report.py
+            export SCHEDLOCK_DIAGNOSTICS="$GITHUB_WORKSPACE/diagnostics"
+            mkdir -p "$SCHEDLOCK_DIAGNOSTICS"
+          fi
+          cargo test --release --locked -p schedlock --all-features --test capacity -- --ignored --nocapture 2>&1 | tee results.txt
+      - name: Report sustained throughput diagnostics
+        if: always() && matrix.suite == 'sustained' && hashFiles('diagnostics/phase.txt') != ''
+        run: python3 scripts/capacity_report.py diagnostics | tee diagnostics/summary.md >> "$GITHUB_STEP_SUMMARY"
       - name: Create disposable kind cluster
         if: matrix.suite == 'kubernetes'
         uses: helm/kind-action@v1
@@ -109,3 +118,4 @@ jobs:
           path: |
             runner.md
             results.txt
+            diagnostics/
