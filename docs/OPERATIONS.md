@@ -373,8 +373,8 @@ The library does not install a global subscriber or send telemetry by itself.
 ## Database failover
 
 A database controller owns replication, fencing and promotion. MariaDB
-replication must use `binlog_format=ROW` because `SKIP LOCKED` and bounded
-`DELETE ... LIMIT` statements are unsafe under statement-based replication.
+replication must use `binlog_format=ROW` because `SKIP LOCKED`, `JSON_TABLE`
+and bounded `DELETE ... LIMIT` statements are unsafe under statement-based replication.
 SQLx reconnects through the configured writer endpoint when failed connections
 are replaced. Use an endpoint that closes old connections on promotion. If the
 connection URL changes, drain and recreate the pool and scheduler with the new
@@ -554,6 +554,13 @@ microseconds for selection, lease updates, history inserts and commit.
 These measurements exclude the Rust client and the rest of the workload.
 Compare them with the sustained run's end-to-end claim latency. The
 profiler itself adds overhead, and server activity can affect CPU samples.
+
+The selection query reads the virtual handler name only when a worker
+excludes handlers. For a batch of jobs with the same lease expiry and no
+pending schedule changes, MariaDB joins the job IDs and individual lease
+tokens to the locked rows by primary key using `JSON_TABLE`. Single jobs and
+mixed state changes use separate update paths. Compare both batch sizes
+on the same runner when evaluating query changes.
 
 ### Reproduce the load
 
