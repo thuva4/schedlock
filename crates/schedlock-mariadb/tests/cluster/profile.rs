@@ -8,10 +8,6 @@ use std::collections::BTreeMap;
 #[ignore = "isolated CPU profile, requires Docker"]
 async fn measure() {
     let db = Database::ready().await;
-    sqlx::raw_sql(schedlock_mariadb::THROUGHPUT_PROFILE)
-        .execute(&db.pool)
-        .await
-        .unwrap();
     println!("profile,batch,statement,samples,mean_cpu_us,mean_elapsed_us");
     for size in [32, 128] {
         // Session profiling includes all statements on this connection. Prepare

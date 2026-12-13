@@ -300,7 +300,7 @@ pub trait JobStore: Send + Sync + 'static {
     /// # Errors
     /// Returns an error on invalid timing or a failed transaction.
     async fn claim_due_triggers(&self, limit: u32, ttl: Duration) -> Result<Vec<Claim>>;
-    /// Legacy stores support only the default route.
+    /// The default implementation supports only the default route.
     /// # Errors
     /// Rejects unsupported routes and propagates claim errors.
     async fn claim_for(&self, worker: &Worker, limit: u32, ttl: Duration) -> Result<Vec<Claim>> {
@@ -323,7 +323,7 @@ pub trait JobStore: Send + Sync + 'static {
         limit: u32,
         ttl: Duration,
     ) -> Result<Vec<(Claim, Option<TraceCarrier>)>> {
-        // Older stores cannot filter by handler. Wait for local gates to reopen
+        // Without handler filtering, wait for local gates to reopen
         // instead of claiming work that cannot start.
         if !worker.excluded_handlers().is_empty() {
             return Ok(Vec::new());

@@ -1,4 +1,4 @@
-//! Compare the previous and current throughput profiles on isolated clusters.
+//! Compare PostgreSQL’s default fillfactor with the shipped schema on isolated clusters.
 //! The WAL position covers every write, including both history events.
 use super::*;
 
@@ -18,13 +18,9 @@ async fn measure() {
     println!(
         "profile,layout,jobs,wal_bytes,wal_bytes_per_job,trigger_table_bytes,trigger_index_bytes"
     );
-    for layout in ["previous", "current"] {
+    for layout in ["postgres_default", "schedlock"] {
         let db = Database::ready().await;
-        sqlx::raw_sql(schedlock_postgres::THROUGHPUT_PROFILE)
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        if layout == "previous" {
+        if layout == "postgres_default" {
             sqlx::query("ALTER TABLE schedlock_triggers RESET (fillfactor)")
                 .execute(&db.pool)
                 .await

@@ -187,22 +187,23 @@ async fn missing_and_panicking_handlers_are_isolated() {
 }
 
 #[test]
-fn replay_restores_missing_legacy_successor() {
-    for (policy, next) in [
-        (MisfirePolicy::FireOnceNow, 40),
-        (MisfirePolicy::SkipMissed, 40),
-        (MisfirePolicy::CatchUpAll, 10),
+fn replay_keeps_the_successor_from_the_first_claim() {
+    for policy in [
+        MisfirePolicy::FireOnceNow,
+        MisfirePolicy::SkipMissed,
+        MisfirePolicy::CatchUpAll,
     ] {
-        let mut trigger = Trigger::interval("legacy", at(0), TTL);
-        trigger.misfire = policy;
+        let trigger = Trigger::interval("report", at(0), TTL).with_misfire(policy);
         let mut row = Record::pending(trigger).unwrap();
-        row.state = State::DeadLetter;
+        let first = row.claim(at(0), TTL).unwrap().unwrap();
+        row.apply(first.lease, at(1), Update::Permanent("failed".into()))
+            .unwrap();
         row.administer(&mut Control::Active, Command::Replay, at(35))
             .unwrap();
         let retry = row.claim(at(35), TTL).unwrap().unwrap();
         assert_eq!(retry.job.scheduled_at, at(0));
         row.apply(retry.lease, at(36), Update::Complete).unwrap();
-        assert_eq!(row.scheduled_at, at(next));
+        assert_eq!(row.scheduled_at, at(10));
     }
 }
 

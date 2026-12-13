@@ -10,7 +10,7 @@
 ![Backends](https://img.shields.io/badge/backends-PostgreSQL%2014%2B%20%7C%20MariaDB%2010.6%2B-336791.svg)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 
-[Quickstart](#quickstart) · [Why schedlock?](#why-schedlock) · [Features](#features) · [Architecture](#architecture) · [Operations Guide](docs/OPERATIONS.md) · [Specification](docs/SPEC.md) · [Security](SECURITY.md)
+[Quickstart](#quickstart) · [Why schedlock?](#why-schedlock) · [Features](#features) · [Architecture](#architecture) · [Operations Guide](docs/OPERATIONS.md) · [Security](SECURITY.md)
 
 </div>
 
@@ -21,7 +21,7 @@ stores schedules, retry state, event history, and renewable leases. Use the
 built-in `MemoryStore` for local jobs and fast tests, or enable `postgres` or
 `mariadb` for multi-pod production clusters.
 
-> Read the [operations guide](docs/OPERATIONS.md) before upgrading or deploying.
+> Read the [operations guide](docs/OPERATIONS.md) before deploying.
 > The [security review](SECURITY.md) covers dependency findings and access controls.
 
 ## Why schedlock?
@@ -57,8 +57,8 @@ flowchart LR
 | --- | --- |
 | [`schedlock`](crates/schedlock/Cargo.toml) | Application facade re-exporting core types and optional SQL stores (`postgres`, `mariadb`, `opentelemetry`) |
 | [`schedlock-core`](crates/schedlock-core/Cargo.toml) | Scheduler runtime, domain model, retry/misfire logic, `JobStore`/`AdminStore`/`ClusterStore`, metrics, and `MemoryStore` |
-| [`schedlock-postgres`](crates/schedlock-postgres/Cargo.toml) | SQLx PostgreSQL store, migrations `0001`–`0008`, `LISTEN`/`NOTIFY` wakeups, and optional throughput profiles |
-| [`schedlock-mariadb`](crates/schedlock-mariadb/Cargo.toml) | SQLx MariaDB/InnoDB store, migrations `0001`–`0008`, queue guards, and optional throughput profiles |
+| [`schedlock-postgres`](crates/schedlock-postgres/Cargo.toml) | SQLx PostgreSQL store with `LISTEN`/`NOTIFY` wakeups |
+| [`schedlock-mariadb`](crates/schedlock-mariadb/Cargo.toml) | SQLx MariaDB/InnoDB store with queue guards |
 
 ## Features
 
@@ -97,10 +97,10 @@ flowchart LR
 ```toml
 [dependencies]
 # In-memory store only:
-schedlock = "0.1"
+schedlock = "0.2"
 
 # Or enable PostgreSQL / MariaDB and OpenTelemetry:
-# schedlock = { version = "0.1", features = ["postgres", "opentelemetry"] }
+# schedlock = { version = "0.2", features = ["postgres", "opentelemetry"] }
 ```
 
 ### 2. Run a job in memory
@@ -151,8 +151,11 @@ credentials only):
 docker compose up -d --wait
 ```
 
-Replace `MemoryStore` with `PostgresStore` or `MariaDbStore` and apply
-migrations:
+**Version 0.2 requires a fresh schema.** If you use the built-in migrator,
+give schedlock its own SQLx migration history.
+
+Replace `MemoryStore` with the SQL store for your database. Run its migration
+before starting workers.
 
 ```rust
 let store = Arc::new(PostgresStore::connect(&url).await?);
@@ -170,12 +173,10 @@ statement, lock, and idle-transaction timeouts (`30s`, `5s`, `15s`). Use
 writer checks, or `new(pool)` to supply an existing SQLx 0.9 pool with
 equivalent limits. Use the store’s `sqlx` re-export to match its pool type.
 
-The built-in migrator uses SQLx's migration history table. If your application
-already manages migrations, apply the
-[PostgreSQL migrations](crates/schedlock-postgres/migrations) or
-[MariaDB migrations](crates/schedlock-mariadb/migrations) in numerical order
-through that system and omit `migrate()`. Both backends also export `SCHEMA` for
-a fresh database. Apply all missing migrations through `0008`.
+If your application manages migrations, skip `migrate()`. Apply the
+[PostgreSQL migration](crates/schedlock-postgres/migrations/0001_initial.sql)
+or the [MariaDB migration](crates/schedlock-mariadb/migrations/0001_initial.sql)
+once through your migration system. Each store exports the same SQL as `SCHEMA`.
 
 ## Schedules, Timezones & Misfires
 
@@ -206,8 +207,7 @@ Cron schedules start strictly after the supplied base:
   `Trigger::cron_in_timezone("report", "30 1 * * *", "Europe/London", now)?`.
   The scheduler stores the IANA zone with the expression and keeps occurrence
   timestamps in UTC. A fixed time in a spring DST gap runs at the first valid
-  instant; a repeated fall-back time runs once at the earlier instant. Upgrade
-  all consumers before submitting zoned expressions.
+  instant. A repeated fall-back time runs once at the earlier instant.
 - **Parser**: powered by Croner. Six fields and aliases such as `@daily` are
   rejected.
 
@@ -336,10 +336,10 @@ asynchronous so the runtime can renew leases.
   `trigger.with_current_trace()` inside producer spans to propagate trace context
   into `schedlock.execute` spans. Call `.with_history(false)` on a store to skip
   `schedlock_history` writes at high scale.
-- **High throughput**: See the optional
+- **High throughput**: The
   [10,000 jobs/s capacity test](docs/OPERATIONS.md#sustained-throughput-test)
-  and optional SQL throughput profiles in `crates/schedlock-postgres/profiles/`
-  and `crates/schedlock-mariadb/profiles/`.
+  uses each store's initial schema. Both schemas favor job writes over queue
+  and handler listing speed.
 
 ## Verification & CI
 
@@ -382,16 +382,16 @@ full reproduction steps.
 
 | Guide | Covers |
 | --- | --- |
-| [Operations Guide](docs/OPERATIONS.md) | Migrations (`0001`–`0008`), multi-pod rollouts, outbox, limits, retention, metrics, failover, and capacity drills |
-| [Specification](docs/SPEC.md) | Delivery semantics, schedule rules, misfire policies, and logical schema contract |
+| [Operations Guide](docs/OPERATIONS.md) | Schema setup, multi-pod rollouts, outbox, limits, retention, metrics, failover, and capacity drills |
+| [PostgreSQL schema](crates/schedlock-postgres/migrations/0001_initial.sql) and [MariaDB schema](crates/schedlock-mariadb/migrations/0001_initial.sql) | Tables, constraints, indexes and the default queue |
 | [Security Review](SECURITY.md) | Trust boundaries, deployment hardening, and reviewed `cargo-audit` findings |
 | [Examples](crates/schedlock/examples) | `once.rs`, `replica.rs`, and `operations.rs` |
 
 **API compatibility:** The supported application interface is the `schedlock`
 facade. `Trigger`, `RetryPolicy`, `Update`, and new control/event enums are
-non-exhaustive—use constructors/builders and include wildcard match arms. Keep
-database migrations in numerical sequence; CI checks SemVer compatibility against
-the base revision and tests upgrades from each earlier schema.
+non-exhaustive. Use constructors or builders and include wildcard match arms.
+CI checks SemVer compatibility against the base revision and tests initial
+schema creation and repeated calls to `migrate()`.
 
 ## License
 

@@ -88,7 +88,7 @@ impl Database {
         }
     }
 
-    async fn prepare(&self, throughput: bool) {
+    async fn prepare(&self) {
         let ddl = "CREATE TABLE effects (
             id VARCHAR(36) NOT NULL, scheduled_us BIGINT NOT NULL,
             started_us BIGINT NOT NULL, attempts INT NOT NULL, worker INT NOT NULL,
@@ -97,22 +97,10 @@ impl Database {
             Self::Pg(pool) => {
                 PostgresStore::new(pool.clone()).migrate().await.unwrap();
                 sqlx::query(ddl).execute(pool).await.unwrap();
-                if throughput {
-                    sqlx::raw_sql(postgres::THROUGHPUT_PROFILE)
-                        .execute(pool)
-                        .await
-                        .unwrap();
-                }
             }
             Self::Maria(pool) => {
                 MariaDbStore::new(pool.clone()).migrate().await.unwrap();
                 sqlx::query(ddl).execute(pool).await.unwrap();
-                if throughput {
-                    sqlx::raw_sql(mariadb::THROUGHPUT_PROFILE)
-                        .execute(pool)
-                        .await
-                        .unwrap();
-                }
             }
         }
     }
@@ -510,7 +498,7 @@ async fn capacity() {
     let port = container.get_host_port_ipv4(port.tcp()).await.unwrap();
     let url = format!("{prefix}@{host}:{port}/{name}");
     let db = Database::connect(&url).await;
-    db.prepare(high_rate()).await;
+    db.prepare().await;
     let mut workers = timeout(Duration::from_secs(60), crash_drill(&db, &url))
         .await
         .unwrap();

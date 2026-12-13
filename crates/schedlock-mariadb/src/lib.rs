@@ -17,29 +17,8 @@ use std::{
 
 pub use sqlx;
 
-/// Optional SQL for a dedicated high-throughput database after migration 0008.
-/// Reduces index maintenance at the cost of slower administration queries.
-/// Apply separately during provisioning, before starting workers.
-pub const THROUGHPUT_PROFILE: &str = include_str!("../profiles/throughput.sql");
-
 /// Raw schema for deployments that manage their own migrations.
-pub const SCHEMA: &str = concat!(
-    include_str!("../migrations/0001_triggers.sql"),
-    "\n",
-    include_str!("../migrations/0002_operations.sql"),
-    "\n",
-    include_str!("../migrations/0003_cluster.sql"),
-    "\n",
-    include_str!("../migrations/0004_retention.sql"),
-    "\n",
-    include_str!("../migrations/0005_indexes.sql"),
-    "\n",
-    include_str!("../migrations/0006_scale.sql"),
-    "\n",
-    include_str!("../migrations/0007_revision.sql"),
-    "\n",
-    include_str!("../migrations/0008_queue_access.sql")
-);
+pub const SCHEMA: &str = include_str!("../migrations/0001_initial.sql");
 
 #[derive(Clone)]
 pub struct MariaDbStore {

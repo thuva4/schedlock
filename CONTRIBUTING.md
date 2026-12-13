@@ -35,10 +35,10 @@ bash scripts/cluster.sh postgres
 bash scripts/cluster.sh mariadb
 ```
 
-Each case uses a disposable database. The migration tests apply each earlier
-migration prefix, seed records and upgrade to the current schema twice.
-Add a fixture for any new data transformation. Keep published migrations
-unchanged and append the next migration to both stores' `SCHEMA` constants.
+Each case uses a disposable database. The migration tests check that each
+store exports its initial migration as `SCHEMA` and that running `migrate()`
+twice preserves jobs. Keep published migrations unchanged. When adding a
+migration, update the schema export and test upgrades from the published schema.
 
 ## Nightly tests
 

@@ -1,4 +1,4 @@
-//! Control operations are separate from the worker interface so existing stores keep working.
+//! Stores can implement control operations separately from the worker interface.
 use crate::*;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -181,16 +181,6 @@ impl Record {
             }
             Command::Replay if self.state == State::DeadLetter => {
                 self.trigger.validate_stored()?;
-                // Before 0002, exhausting retries cleared the frozen successor.
-                // Only rebuild a missing one. A new dead letter keeps its original tick.
-                if self.resume_at.is_none() {
-                    let cutoff = if self.trigger.misfire == MisfirePolicy::CatchUpAll {
-                        self.scheduled_at
-                    } else {
-                        now.max(self.scheduled_at)
-                    };
-                    self.resume_at = self.trigger.schedule.successor(self.scheduled_at, cutoff)?;
-                }
                 self.state = State::Failed;
                 self.available_at = now;
                 self.retries = 0;

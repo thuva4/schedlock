@@ -1,7 +1,7 @@
-# Security review for 0.1.0
+# Security review
 
-Reviewed on 2026-12-11. The review covers the Rust workspace, SQL migrations,
-runtime failure handling and CI. This is a source and dependency review.
+The 2026-12-11 review covered the Rust workspace, SQL migrations,
+runtime failure handling and CI as of that date. It predates the 0.2 schema.
 It does not certify the deployment, its access controls or its handlers.
 
 ## Findings and controls

@@ -1,78 +1,37 @@
-# Operating schedlock 0.1
+# Operating schedlock 0.2
 
-## Deploy and upgrade
+## Deploy the schema
 
-Use one writable database endpoint for every replica. Register the same named
-handlers everywhere. Decide how the application will deduplicate each effect.
-Keep the same UUID and scheduled instant across retries and recovery.
+Version 0.2 starts with one migration per database engine. Use a fresh
+database or schema with no existing schedlock tables.
 
-1. Back up the scheduler tables and the SQLx migration history. Verify that the
-   backup can be restored to an isolated database.
-2. For a first upgrade from schema 0001 or 0002, drain and stop legacy workers.
-   They can ignore queue, revision or pause restrictions. Start rolling application
-   upgrades only after all workers understand migration 0003.
-3. Apply the schema with a migration account. For a dedicated SQLx migration
-   history, run `store.migrate().await?`. For an existing application migration
-   system, apply the database-specific SQL files in order. Use one method only.
-4. Apply missing migrations in order. Migration 0002 adds controls and history.
-   Migration 0003 adds queue policies, a unique schedule key, owner and routing
-   columns, and an indexed, generated due time. Existing triggers use the default
-   route and have no registration key. Keep using their IDs. A new key creates
-   a separate schedule. Migration 0004 adds an indexed completion timestamp.
-   Existing completed rows begin their retention period at migration time.
-   Budget time, disk space and locks for the table rewrite. Apply 0004 before
-   starting this build. If 0003 workers remain active during the migration,
-   backfill any completed rows with a null timestamp after those workers drain.
-   Use the current database time in UTC. Migration 0005 drops the legacy
-   `schedlock_expiry` index, adds partial/covering indexes for due claims, active
-   leases, and state filtering, and optimizes retention scans. Migration 0006
-   adds the `priority` column (`SMALLINT DEFAULT 2`), updates `schedlock_due` to
-   order by `(queue_name, partition_id, priority, due_at, id)`, and creates
-   `schedlock_partitions` for dynamic partition leasing. Migration 0007 replaces
-   `schedlock_ready` with `schedlock_revision`. Apply it before upgrading the
-   workers. MariaDB revision 1 claims reference the new index by name. Retain
-   the new index on rollback. Check custom queries for legacy index hints.
-   The index isolates revision 1 from newer work. Revision 2 and later still
-   filter older compatible revisions in priority order. For large incompatible
-   backlogs use different queues or partitions during rollout.
-   Apply migration 0008 before upgrading workers. It adds indexes for queue
-   pagination, handler lookup and dead letters. MariaDB also adds a virtual
-   handler key and a queue guard table. Grant workers SELECT on the guard
-   table. Budget extra disk space and index maintenance for these lookups.
+1. Use one writable database endpoint for every replica. Register the same
+   handlers everywhere. Deduplicate effects by UUID and scheduled instant.
+2. Apply the schema once with a migration account. If schedlock owns the SQLx
+   migration history, run `store.migrate().await?`. Otherwise, apply the
+   [PostgreSQL migration](../crates/schedlock-postgres/migrations/0001_initial.sql)
+   or [MariaDB migration](../crates/schedlock-mariadb/migrations/0001_initial.sql)
+   through your application migration system. Each store exports that file as
+   `SCHEMA`. Use only one method.
+3. Configure a runtime role with SELECT, INSERT and UPDATE on the trigger
+   table and SELECT and INSERT on the history table. Grant PostgreSQL sequence
+   USAGE for history inserts. Grant SELECT on `schedlock_queues` and the UPDATE
+   privilege needed for locking reads. Queue provisioning also needs INSERT.
+   MariaDB workers need SELECT on `schedlock_queue_guards`. Give retention
+   jobs DELETE access separately. Restrict administration in the application.
+4. Start one worker and submit a one-shot job. With history enabled, verify
+   that a Claimed event precedes Succeeded. Then start the remaining replicas.
+5. Back up the scheduler tables and migration history. Verify that you can
+   restore them to an isolated database. Reconcile external effects before
+   restarting work from a backup.
 
-   **Large databases.** Rehearse DDL with a copy of production data. Standard
-   PostgreSQL index builds block writes. With an external migrator, run `CREATE INDEX CONCURRENTLY` (e.g.
-   building `schedlock_due_v2` concurrently and swapping/dropping the old index),
-   and backfill large columns in bounded primary-key batches before adding
-   constraints `NOT VALID` + `VALIDATE CONSTRAINT`. On MariaDB 10.6+, add
-   nullable or constant-default columns with `ALGORITHM=INSTANT` where supported
-   and add secondary indexes with `ALGORITHM=INPLACE, LOCK=NONE`. Always verify
-   the schema matches the migrations before recording SQLx migration history.
-5. Confirm that all existing IDs, states, payloads and due times remain intact.
-   Run a canary one-shot and verify a Claimed event followed by Succeeded.
-6. Start the remaining replicas. Use a runtime role with SELECT, INSERT and
-   UPDATE on the trigger table, plus SELECT and INSERT on the history table.
-   Grant SELECT on `schedlock_queues` and the UPDATE privilege needed for
-   locking reads. Queue provisioning also needs INSERT. Grant PostgreSQL
-   sequence USAGE for history inserts. Give retention jobs
-   DELETE on history separately. Restrict administration in the application.
+SQLx checks migration checksums. Never edit an applied migration. MariaDB
+can commit DDL independently. After a partial migration, keep workers stopped
+and compare the actual schema with the migration file. Verify the schema
+before clearing a dirty migration marker.
 
-SQLx checks migration checksums. Never edit applied migrations. MariaDB can
-commit DDL independently. After a partial migration, stop workers and compare
-the actual schema with all migration files before restoring or completing the
-upgrade. Do not clear a dirty migration marker without verifying the schema.
-
-Before using zoned cron schedules, upgrade every worker that can claim them.
-The serialized cron expression includes a `CRON_TZ=Area/Location` prefix.
-Older workers can quarantine those expressions. Use revision gating or a
-separate queue during rollout. For consistent daylight saving rules, deploy
-the same time zone data on all replicas. Test local schedules at transitions.
-
-**Rollback.** Stop new replicas first. Export the control and history records.
-An older worker can execute paused work. Restore the pre-upgrade backup into
-an isolated database, reconcile work completed since backup and verify pending
-jobs before redirecting traffic. Preserve the original database for investigation.
-Never assume that restoring scheduler state rolls back external effects.
+For consistent daylight saving rules, deploy the same time zone data on all
+replicas. Test local schedules at transitions.
 
 ## Run multiple pods
 
@@ -168,10 +127,9 @@ before persisting each lease. Then return true from
 
 By default the database uses the existing queue row for coordination.
 To isolate admission, renewal and rebalancing from insert foreign-key
-checks, upgrade all replicas through migration 0008 and drain consumers
-of the selected queue. With the queue idle, insert one persistent guard
-using the provisioning account. For example, for a queue named reports,
-run the following statement once.
+checks, drain consumers of the selected queue. With the queue idle, use
+the provisioning account to insert one persistent guard. For a queue named
+`reports`, run the following statement once.
 
 ```sql
 INSERT INTO schedlock_queue_guards(name) VALUES ('reports');
@@ -179,9 +137,8 @@ INSERT INTO schedlock_queue_guards(name) VALUES ('reports');
 
 Restart consumers together. Every replica checks this table in the
 transaction. Do not change guard membership while workers are active.
-Before rolling back to workers that lock the original queue row, drain
-consumers again and remove the selected guard. Admission still serializes
-within a capped queue.
+To return to locking the queue row, drain consumers again and remove
+the selected guard. Admission still serializes within a capped queue.
 
 ## Optional transactional outbox
 
@@ -196,10 +153,8 @@ one transaction. Source success means the handoff committed. It gives no
 guarantee about delivery downstream. The destination inherits the handler,
 scheduled time and retry policy. The new payload contains `trigger_id` and
 `payload`. The 1 MiB limit applies to the encoded source payload, including
-JSON escapes. The scheduler adds 64 bytes for the outbox envelope. Upgrade
-destination workers before forwarding payloads near this limit. Older workers
-can quarantine deliveries larger than 1 MiB. Keep destination capacity separate
-from the dispatch limit.
+JSON escapes. The scheduler adds 64 bytes for the outbox envelope. Keep
+destination capacity separate from the dispatch limit.
 
 Run a normal scheduler on the destination. Register a handler that executes
 the work or submits it through your broker client and awaits acknowledgement.
@@ -312,9 +267,7 @@ may prevent decoding. List and history remain available independently.
 
 **Before replay**, check the external system using the occurrence key. Fix the
 handler or dependency first. Replay preserves the current occurrence and its
-stored successor. For a recurring dead letter created before migration 0002,
-the scheduler reconstructs a missing successor at replay. CatchUpAll uses
-the next original tick. Other policies resume after the replay time. For quarantined data, reconstruct a validated replacement and
+stored successor. For quarantined data, reconstruct a validated replacement and
 discard the damaged row. Never bulk replay without checking downstream effects.
 
 ## Retention
@@ -487,9 +440,9 @@ The `capacity`, `sustained` and `kubernetes` suites run separately on PostgreSQL
 Compare the job summaries and download the artifacts named with the commit SHA.
 The SQL artifacts include the runner capacity and Rust version.
 
-Include index maintenance in the write budget. At migration 0008,
-PostgreSQL has ten indexes on `schedlock_triggers`, including the primary
-key and unique registration index. State changes update indexed columns
+Include index maintenance in the write budget. PostgreSQL has eight indexes
+on `schedlock_triggers`, including the primary key and unique registration
+index. State changes update indexed columns
 and prevent heap-only tuple (HOT) updates. Partial indexes apply only to
 matching rows. Measure WAL volume, dead tuples and autovacuum activity over
 a full claim, completion and retention cycle. InnoDB secondary indexes
@@ -586,7 +539,8 @@ fresh containers after the load test, even if the throughput check fails.
 Each job publishes `profile.csv` and the test log with its artifacts.
 
 The PostgreSQL comparison uses two fresh databases with the same indexes.
-The previous layout uses the default fillfactor. The current layout uses 50.
+One uses the PostgreSQL default fillfactor. The other uses the value of 50
+from the schedlock migration.
 Each processes 8,192 one-shot jobs in batches of 128. Each job has a 1 KiB
 payload and two history events. The test measures the change in the
 cluster's WAL insert position from the first insert through the final
@@ -618,23 +572,15 @@ To reproduce the workload, use these settings.
   15-minute checkpoint timeout. MariaDB uses a 1 GiB buffer pool and a
   1 GiB redo log. The test keeps durable commits enabled.
 
-The test applies the optional throughput profile after migration 0008.
-For your own database, review the scripts below and apply the selected
-profile separately during provisioning. On a populated database, plan
-for DDL locks and disk use. The profile does not change SQLx migration
-history. Check index requirements before each subsequent upgrade.
+The capacity test uses the initial schema without extra SQL. Both stores
+omit dedicated queue and handler pagination indexes to reduce write costs.
+Listings can scan more rows. MariaDB also omits dedicated state and
+dead-letter indexes, so filtered listings and dead-letter counts can cost more.
 
-| Backend | Optional profile | Trade-off | Restore default indexes |
-| --- | --- | --- | --- |
-| PostgreSQL | [Apply](../crates/schedlock-postgres/profiles/throughput.sql) | Slower queue and handler pagination, more space for pending rows | [Restore](../crates/schedlock-postgres/profiles/restore.sql) |
-| MariaDB | [Apply](../crates/schedlock-mariadb/profiles/throughput.sql) | Slower queue, handler, state and dead-letter queries | [Restore](../crates/schedlock-mariadb/profiles/restore.sql) |
-
-The PostgreSQL profile sets the trigger table's `fillfactor` to 50. New
-inserts leave room for the claim and completion updates on the same page.
-This can reduce WAL when the job definition stays unchanged. A queue with
-many future jobs can use more pages before workers claim them. Changing
-the setting does not repack existing rows. The restore script resets the
-fillfactor to the table default. Record and reapply any custom setting.
+PostgreSQL sets `fillfactor = 50` on `schedlock_triggers`. Inserts leave room
+for claim and completion updates on the same page. This can reduce WAL when
+the job definition stays unchanged. A queue with many future jobs can use
+more pages before workers claim them.
 
 These settings target short, batchable jobs. Test actual handlers and
 replication latency before sizing a deployment. At 10,000 one-shots/s
