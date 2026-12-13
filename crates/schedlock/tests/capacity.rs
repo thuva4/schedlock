@@ -46,6 +46,10 @@ fn high_rate() -> bool {
     env::var("SCHEDLOCK_10K").as_deref() == Ok("1")
 }
 
+fn wakeups() -> bool {
+    env::var("SCHEDLOCK_WAKEUPS").as_deref() == Ok("1")
+}
+
 #[derive(Clone)]
 enum Database {
     Pg(sqlx::PgPool),
@@ -83,6 +87,9 @@ impl Database {
 
     fn store(&self) -> Arc<dyn ClusterStore> {
         match self {
+            Self::Pg(pool) if wakeups() => {
+                Arc::new(PostgresStore::new(pool.clone()).with_partition_notifications())
+            }
             Self::Pg(pool) => Arc::new(PostgresStore::new(pool.clone())),
             Self::Maria(pool) => Arc::new(MariaDbStore::new(pool.clone())),
         }
@@ -207,14 +214,25 @@ async fn worker(url: String, number: i32) {
         diagnostics::worker_store(&db),
         Config {
             concurrency: if high_rate() { 256 } else { 32 },
-            poll_interval: Duration::from_millis(5),
+            poll_interval: if wakeups() {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(5)
+            },
             lease_duration: Duration::from_secs(6),
             heartbeat_interval: Duration::from_secs(1),
         },
     )
     .unwrap()
     .with_completion_batching()
-    .with_worker(Worker::new(&format!("worker-{number}"), route).unwrap());
+    .with_worker(Worker::new(&format!("worker-{number}"), route.clone()).unwrap());
+    if wakeups() {
+        let Database::Pg(pool) = &db else {
+            panic!("wakeups require PostgreSQL");
+        };
+        let listener = PostgresStore::new(pool.clone()).partition_wakeup(&route);
+        scheduler = scheduler.with_wakeup(listener);
+    }
     let stop = CancellationToken::new();
     let eof = stop.clone();
     std::thread::spawn(move || {
@@ -239,6 +257,24 @@ async fn worker(url: String, number: i32) {
         }
     });
     let metrics = scheduler.metrics();
+    if number > 0 && env::var_os("SCHEDLOCK_WAKEUPS").is_some() {
+        // Sample while the killed worker's six-second lease is still active.
+        let idle = metrics.clone();
+        tokio::spawn(async move {
+            let polls = || -> u64 {
+                idle.prometheus()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("schedlock_polls_total "))
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            };
+            sleep(Duration::from_secs(1)).await;
+            let before = polls();
+            sleep(Duration::from_secs(3)).await;
+            println!("replica {number}: {} idle polls in 3s", polls() - before);
+        });
+    }
     scheduler.run(stop).await.unwrap();
     println!("replica {number}: {}", metrics.prometheus());
 }

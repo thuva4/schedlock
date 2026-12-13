@@ -10,7 +10,7 @@ on:
         description: Benchmark suite
         type: choice
         default: all
-        options: [all, core, load, capacity, sustained, isolated, profile, kubernetes]
+        options: [all, core, load, capacity, sustained, isolated, profile, kubernetes, wakeups]
       backend:
         description: Database backend for SQL benchmarks
         type: choice
@@ -56,7 +56,7 @@ jobs:
 
   database:
     name: ${{ matrix.suite }} (${{ matrix.backend }})
-    if: inputs.suite != 'core'
+    if: inputs.suite != 'core' && inputs.suite != 'wakeups'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
@@ -151,3 +151,54 @@ jobs:
             profile.csv
             uuid.csv
             profile.log
+
+  wakeups:
+    name: PostgreSQL wakeups (${{ matrix.workload }})
+    if: inputs.suite == 'wakeups' && inputs.backend != 'mariadb'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        workload: [capacity, sustained]
+    env:
+      DB_BACKEND: postgres
+      SCHEDLOCK_10K: ${{ matrix.workload == 'sustained' && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          path: baseline
+      - name: Compare polling and notifications on the same runner
+        run: |
+          # Use the same driver and a fresh PostgreSQL container for each run.
+          cp crates/schedlock/tests/capacity.rs baseline/crates/schedlock/tests/
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          test_command=(cargo test --release --locked -p schedlock --all-features --test capacity)
+          failed=0
+          {
+            echo "main $(git -C baseline rev-parse HEAD), branch $GITHUB_SHA"
+            echo "$(nproc) CPUs, $(rustc -V)"
+          } | tee results.txt >> "$GITHUB_STEP_SUMMARY"
+          for mode in main-polling main-wakeups branch-wakeups; do
+            echo "### $mode" | tee -a results.txt >> "$GITHUB_STEP_SUMMARY"
+            dir=baseline
+            export SCHEDLOCK_WAKEUPS=1
+            if [[ $mode == main-polling ]]; then
+              export SCHEDLOCK_WAKEUPS=0
+            elif [[ $mode == branch-wakeups ]]; then
+              dir=.
+              # Rebuild local crates while retaining compiled dependencies.
+              cargo clean --release -p schedlock -p schedlock-core -p schedlock-postgres -p schedlock-mariadb
+            fi
+            (cd "$dir" && "${test_command[@]}" -- --ignored --exact capacity --nocapture) 2>&1 | tee -a results.txt || failed=1
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: wakeups-${{ matrix.workload }}-${{ github.sha }}
+          path: results.txt

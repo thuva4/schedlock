@@ -49,6 +49,10 @@ struct Measured(Arc<dyn JobStore>);
 
 #[async_trait::async_trait]
 impl JobStore for Measured {
+    async fn idle_delay(&self, workers: &[Worker], fallback: Duration) -> Result<Duration> {
+        self.0.idle_delay(workers, fallback).await
+    }
+
     async fn claim_with_context(
         &self,
         worker: &Worker,

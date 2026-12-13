@@ -477,6 +477,15 @@ The `capacity`, `sustained` and `kubernetes` suites run separately on PostgreSQL
 Compare the job summaries and download the artifacts named with the commit SHA.
 The SQL artifacts include the runner capacity and Rust version.
 
+Select `wakeups` and `postgres` for a manual comparison against `main`.
+The capacity and sustained workloads run on separate runners. Each runner
+tests three configurations in order with fresh PostgreSQL 16 containers.
+It measures `main` with 5 ms polling, then `main` and the selected branch
+with partition notifications and a five-second fallback. The workers also
+report idle claim counts during three seconds of the crash drill.
+Compare rates including drain and p99 start delays within each workload.
+The sustained throughput threshold applies to all three configurations.
+
 Include index maintenance in the write budget. PostgreSQL has eight indexes
 on `schedlock_triggers`, including the primary key and unique registration
 index. Only registered jobs enter the partial registration index.
