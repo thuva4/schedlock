@@ -257,6 +257,7 @@ impl Scheduler {
     }
 
     /// Group concurrent successful completions in bounded transactions.
+    /// During bursts, collect up to 128 entries with a one millisecond window.
     /// Use with SQL stores and lease durations well above the store timeout.
     #[must_use]
     pub fn with_completion_batching(mut self) -> Self {
@@ -728,8 +729,9 @@ async fn persist(
     mut rx: tokio::sync::mpsc::Receiver<Completion>,
     timeout: Duration,
 ) {
-    let mut batch = Vec::new();
-    while rx.recv_many(&mut batch, 128).await > 0 {
+    let mut batch = Vec::with_capacity(128);
+    let mut writer = AdaptiveBatch::new(Duration::from_millis(1).min(timeout / 10));
+    while writer.receive(&mut rx, &mut batch).await > 0 {
         batch.retain(|(_, tx)| !tx.is_closed());
         if batch.is_empty() {
             continue;

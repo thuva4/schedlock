@@ -19,7 +19,10 @@ use tokio::sync::Notify;
 pub use sqlx;
 
 /// Raw schema for deployments that manage their own migrations.
-pub const SCHEMA: &str = include_str!("../migrations/0001_initial.sql");
+pub const SCHEMA: &str = concat!(
+    include_str!("../migrations/0001_initial.sql"),
+    include_str!("../migrations/0002_compact_triggers.sql"),
+);
 
 #[derive(Clone, Copy)]
 enum Notifications {
@@ -1242,7 +1245,8 @@ impl ClusterStore for PostgresStore {
             let mut tx = conn.begin().await.map_err(db_error)?;
             sqlx::query("INSERT INTO schedlock_triggers
                  (id,definition,state,scheduled_at,available_at,queue_name,partition_id,min_revision,registration,priority)
-                 VALUES ($1,$2,'Pending',$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (registration) DO NOTHING")
+                 VALUES ($1,$2,'Pending',$3,$4,$5,$6,$7,$8,$9)
+                 ON CONFLICT (registration) WHERE registration IS NOT NULL DO NOTHING")
                 .bind(r.trigger.id.to_string()).bind(Json(&r.trigger)).bind(r.scheduled_at).bind(r.available_at)
                 .bind(route.queue()).bind(i32::from(route.partition())).bind(i32::from(route.revision()))
                 .bind(key.as_str()).bind(r.trigger.priority.rank())

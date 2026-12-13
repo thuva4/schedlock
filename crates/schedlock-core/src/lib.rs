@@ -2,6 +2,7 @@
 //! See [`Scheduler`] and [`JobStore`] for the runtime and persistence contracts.
 
 mod admin;
+mod batch;
 mod cluster;
 mod domain;
 mod metrics;
@@ -9,6 +10,7 @@ mod scheduler;
 mod store;
 
 pub use admin::*;
+pub use batch::AdaptiveBatch;
 pub use chrono::{DateTime, Utc};
 pub use cluster::*;
 pub use domain::*;

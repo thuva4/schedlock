@@ -1,6 +1,6 @@
 //! A bounded ledger writer for the throughput workload. Each handler waits
 //! for its own acknowledgement after the database commits the whole batch.
-use super::{Database, Job, PAYLOAD_BYTES, Utc, sqlx};
+use super::{AdaptiveBatch, Database, Duration, Job, PAYLOAD_BYTES, Utc, sqlx};
 use tokio::sync::{mpsc, oneshot};
 
 struct Entry {
@@ -18,7 +18,8 @@ impl Ledger {
         let (tx, mut rx) = mpsc::channel(256);
         tokio::spawn(async move {
             let mut batch = Vec::with_capacity(128);
-            while rx.recv_many(&mut batch, 128).await > 0 {
+            let mut writer = AdaptiveBatch::new(Duration::from_millis(1));
+            while writer.receive(&mut rx, &mut batch).await > 0 {
                 let start = tokio::time::Instant::now();
                 let result = write(&db, worker, &batch).await.map_err(|e| e.to_string());
                 if result.is_ok() {

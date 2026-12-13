@@ -18,8 +18,16 @@ async fn measure() {
     println!(
         "profile,layout,jobs,wal_bytes,wal_bytes_per_job,trigger_table_bytes,trigger_index_bytes"
     );
-    for layout in ["postgres_default", "schedlock"] {
-        let db = Database::ready().await;
+    for layout in ["postgres_default", "initial", "schedlock"] {
+        let db = Database::empty().await;
+        if layout == "schedlock" {
+            db.store.migrate().await.unwrap();
+        } else {
+            sqlx::raw_sql(include_str!("../../migrations/0001_initial.sql"))
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
         if layout == "postgres_default" {
             sqlx::query("ALTER TABLE schedlock_triggers RESET (fillfactor)")
                 .execute(&db.pool)

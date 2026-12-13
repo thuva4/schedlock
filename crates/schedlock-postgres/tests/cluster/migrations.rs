@@ -1,12 +1,10 @@
 use super::*;
 
 #[test]
-fn exported_schema_matches_initial_migration() {
+fn exported_schema_matches_migrations() {
     let migrator = sqlx::migrate!();
-    assert_eq!(migrator.migrations.len(), 1);
-    let initial = &migrator.migrations[0];
-    assert_eq!(initial.version, 1);
-    assert_eq!(initial.sql, schedlock_postgres::SCHEMA);
+    let sql: String = migrator.iter().map(|m| m.sql.as_ref()).collect();
+    assert_eq!(sql, schedlock_postgres::SCHEMA);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -63,4 +61,50 @@ async fn corrupt_definition_does_not_block_claims() {
         EventKind::Quarantined
     );
     store.administer(bad, Command::Discard).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn compact_upgrade_preserves_registered_and_large_jobs() {
+    let db = Database::empty().await;
+    let migrations = sqlx::migrate!();
+    sqlx::raw_sql(&migrations.migrations[0].sql)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let key = ScheduleKey::new("upgrade", "test", "once").unwrap();
+    let due = Utc::now() - Duration::from_secs(1);
+    let job = Trigger::once("test", due);
+    let id = job.id;
+    db.store
+        .register_once(&key, &Route::default(), job.clone())
+        .await
+        .unwrap();
+    sqlx::raw_sql(&migrations.migrations[1].sql)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.store
+            .register_once(&key, &Route::default(), job)
+            .await
+            .unwrap(),
+        id
+    );
+    let payload: String = (0..256).map(|_| Uuid::new_v4().to_string()).collect();
+    let large = Trigger::once("test", due).payload(payload.clone());
+    let large_id = large.id;
+    db.store.insert(large).await.unwrap();
+    let claims = db
+        .store
+        .claim_due_triggers(2, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 2);
+    for claim in claims {
+        db.store.complete_trigger(claim.lease).await.unwrap();
+    }
+    let record = db.store.get(large_id).await.unwrap().unwrap();
+    assert_eq!(record.trigger.payload, payload);
+    assert_eq!(record.state, State::Completed);
 }
