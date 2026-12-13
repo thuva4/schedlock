@@ -315,7 +315,7 @@ pub(super) async fn run(action: &str) {
     let db = Database::connect(&env::var("DATABASE_URL").unwrap()).await;
     match action {
         "init" => {
-            db.prepare(false).await;
+            db.prepare().await;
             let ddl = "CREATE TABLE replicas(worker INT PRIMARY KEY, revision INT,
                 startup VARCHAR(36), drained INT)";
             with_pool!(&db, |pool| {
