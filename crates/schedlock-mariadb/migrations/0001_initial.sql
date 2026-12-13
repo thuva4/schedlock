@@ -51,7 +51,12 @@ CREATE TABLE schedlock_history (
     trigger_id VARCHAR(36) NOT NULL,
     recorded_at DATETIME(6) NOT NULL,
     detail JSON NOT NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+PARTITION BY RANGE (seq) (
+    PARTITION history_0 VALUES LESS THAN (100000000),
+    PARTITION history_1 VALUES LESS THAN (200000000),
+    PARTITION history_tail VALUES LESS THAN MAXVALUE
+);
 
 CREATE INDEX schedlock_by_trigger ON schedlock_history (trigger_id, seq);
 CREATE INDEX schedlock_retention ON schedlock_history (recorded_at, seq);

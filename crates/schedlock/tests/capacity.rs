@@ -494,6 +494,15 @@ async fn capacity() {
     .start()
     .await
     .unwrap();
+    // Docker starts the database outside the producer's inherited CPU set.
+    // Pin it before preparation, the crash drill and all measured work.
+    if let Ok(cpus) = env::var("SCHEDLOCK_DB_CPUS") {
+        let status = Process::new("docker")
+            .args(["update", "--cpuset-cpus", &cpus, container.id()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "could not isolate database CPUs");
+    }
     let host = container.get_host().await.unwrap();
     let port = container.get_host_port_ipv4(port.tcp()).await.unwrap();
     let url = format!("{prefix}@{host}:{port}/{name}");

@@ -19,10 +19,7 @@ use tokio::sync::Notify;
 pub use sqlx;
 
 /// Raw schema for deployments that manage their own migrations.
-pub const SCHEMA: &str = concat!(
-    include_str!("../migrations/0001_initial.sql"),
-    include_str!("../migrations/0002_compact_triggers.sql"),
-);
+pub const SCHEMA: &str = include_str!("../migrations/0001_initial.sql");
 
 #[derive(Clone, Copy)]
 enum Notifications {

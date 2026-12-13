@@ -18,7 +18,7 @@ CREATE TABLE schedlock_triggers (
     last_error TEXT,
     control VARCHAR(12) NOT NULL DEFAULT 'Active'
         CHECK (control IN ('Active', 'Paused', 'Cancelled')),
-    registration VARCHAR(290) COLLATE "C" UNIQUE,
+    registration VARCHAR(290) COLLATE "C",
     queue_name VARCHAR(96) COLLATE "C" NOT NULL DEFAULT 'default',
     partition_id INTEGER NOT NULL DEFAULT 0,
     min_revision INTEGER NOT NULL DEFAULT 1,
@@ -33,7 +33,12 @@ CREATE TABLE schedlock_triggers (
     CONSTRAINT schedlock_queue_fk FOREIGN KEY (queue_name) REFERENCES schedlock_queues(name),
     CHECK ((state = 'Running' AND lease_id IS NOT NULL AND locked_until IS NOT NULL)
         OR (state <> 'Running' AND lease_id IS NULL AND locked_until IS NULL))
-) WITH (fillfactor = 50);
+-- Compress large definitions or keep them in TOAST across state changes.
+) WITH (fillfactor = 50, toast_tuple_target = 512);
+
+-- Independent jobs do not need an entry for a null registration.
+CREATE UNIQUE INDEX schedlock_registered ON schedlock_triggers (registration)
+    WHERE registration IS NOT NULL;
 
 CREATE INDEX schedlock_due ON schedlock_triggers (queue_name, partition_id, priority, due_at, id)
     INCLUDE (min_revision)
@@ -58,7 +63,15 @@ CREATE TABLE schedlock_history (
     trigger_id VARCHAR(36) NOT NULL,
     recorded_at TIMESTAMPTZ(6) NOT NULL,
     detail JSONB NOT NULL
-);
+) PARTITION BY RANGE (seq);
+
+-- Keep sequence cursors globally unique. The last partition accepts overflow.
+CREATE TABLE schedlock_history_0 PARTITION OF schedlock_history
+    FOR VALUES FROM (MINVALUE) TO (100000000);
+CREATE TABLE schedlock_history_1 PARTITION OF schedlock_history
+    FOR VALUES FROM (100000000) TO (200000000);
+CREATE TABLE schedlock_history_tail PARTITION OF schedlock_history
+    FOR VALUES FROM (200000000) TO (MAXVALUE);
 
 CREATE INDEX schedlock_by_trigger ON schedlock_history (trigger_id, seq);
 CREATE INDEX schedlock_retention ON schedlock_history (recorded_at, seq);

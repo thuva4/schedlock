@@ -1,10 +1,12 @@
 use super::*;
 
 #[test]
-fn exported_schema_matches_migrations() {
+fn exported_schema_matches_initial_migration() {
     let migrator = sqlx::migrate!();
-    let sql: String = migrator.iter().map(|m| m.sql.as_ref()).collect();
-    assert_eq!(sql, schedlock_postgres::SCHEMA);
+    assert_eq!(migrator.migrations.len(), 1);
+    let initial = &migrator.migrations[0];
+    assert_eq!(initial.version, 1);
+    assert_eq!(initial.sql, schedlock_postgres::SCHEMA);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -65,46 +67,50 @@ async fn corrupt_definition_does_not_block_claims() {
 
 #[tokio::test]
 #[ignore = "requires Docker"]
-async fn compact_upgrade_preserves_registered_and_large_jobs() {
-    let db = Database::empty().await;
-    let migrations = sqlx::migrate!();
-    sqlx::raw_sql(&migrations.migrations[0].sql)
-        .execute(&db.pool)
-        .await
-        .unwrap();
-    let key = ScheduleKey::new("upgrade", "test", "once").unwrap();
+async fn large_definition_survives_claim_and_completion() {
+    let db = Database::ready().await;
     let due = Utc::now() - Duration::from_secs(1);
-    let job = Trigger::once("test", due);
-    let id = job.id;
-    db.store
-        .register_once(&key, &Route::default(), job.clone())
-        .await
-        .unwrap();
-    sqlx::raw_sql(&migrations.migrations[1].sql)
-        .execute(&db.pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        db.store
-            .register_once(&key, &Route::default(), job)
-            .await
-            .unwrap(),
-        id
-    );
     let payload: String = (0..256).map(|_| Uuid::new_v4().to_string()).collect();
     let large = Trigger::once("test", due).payload(payload.clone());
     let large_id = large.id;
     db.store.insert(large).await.unwrap();
     let claims = db
         .store
-        .claim_due_triggers(2, Duration::from_secs(30))
+        .claim_due_triggers(1, Duration::from_secs(30))
         .await
         .unwrap();
-    assert_eq!(claims.len(), 2);
+    assert_eq!(claims.len(), 1);
     for claim in claims {
         db.store.complete_trigger(claim.lease).await.unwrap();
     }
     let record = db.store.get(large_id).await.unwrap().unwrap();
     assert_eq!(record.trigger.payload, payload);
     assert_eq!(record.state, State::Completed);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn history_cursor_and_retention_cross_partition_boundary() {
+    let db = Database::ready().await;
+    sqlx::query("ALTER SEQUENCE schedlock_history_seq_seq RESTART WITH 99999999")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let job = Trigger::once("test", Utc::now() - Duration::from_secs(1));
+    let id = job.id;
+    db.store.insert(job).await.unwrap();
+    let claims = db
+        .store
+        .claim_due_triggers(1, Duration::from_secs(30))
+        .await
+        .unwrap();
+    db.store.complete_trigger(claims[0].lease).await.unwrap();
+    let first = db.store.history(id, 0, 1).await.unwrap();
+    assert_eq!(first[0].sequence, 99_999_999);
+    let second = db.store.history(id, first[0].sequence, 1).await.unwrap();
+    assert_eq!(second[0].sequence, 100_000_000);
+    assert_eq!(second[0].event.kind, EventKind::Succeeded);
+    let cutoff = Utc::now() + Duration::from_secs(60);
+    assert_eq!(db.store.prune_history(cutoff).await.unwrap(), 2);
+    assert!(db.store.history(id, 0, 10).await.unwrap().is_empty());
 }

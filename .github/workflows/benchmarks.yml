@@ -10,7 +10,7 @@ on:
         description: Benchmark suite
         type: choice
         default: all
-        options: [all, core, load, capacity, sustained, profile, kubernetes]
+        options: [all, core, load, capacity, sustained, isolated, profile, kubernetes]
       backend:
         description: Database backend for SQL benchmarks
         type: choice
@@ -90,18 +90,30 @@ jobs:
           sed -n -e 's/^::group::/### /p' -e 's/.*schedlock load: /- /p' results.txt >> "$GITHUB_STEP_SUMMARY"
           grep -q 'schedlock load:' results.txt
       - name: Measure worker recovery and throughput
-        if: matrix.suite == 'capacity' || matrix.suite == 'sustained'
+        if: matrix.suite == 'capacity' || matrix.suite == 'sustained' || matrix.suite == 'isolated'
         env:
-          SCHEDLOCK_10K: ${{ matrix.suite == 'sustained' && '1' || '0' }}
+          SCHEDLOCK_10K: ${{ matrix.suite != 'capacity' && '1' || '0' }}
         run: |
           if [[ "$SCHEDLOCK_10K" == 1 ]]; then
             python3 -B scripts/test_capacity_report.py
             export SCHEDLOCK_DIAGNOSTICS="$GITHUB_WORKSPACE/diagnostics"
             mkdir -p "$SCHEDLOCK_DIAGNOSTICS"
           fi
-          cargo test --release --locked -p schedlock --all-features --test capacity -- --ignored --nocapture 2>&1 | tee results.txt
+          test_command=(cargo test --release --locked -p schedlock --all-features --test capacity)
+          prefix=()
+          if [[ "${{ matrix.suite }}" == isolated ]]; then
+            "${test_command[@]}" --no-run
+            mapfile -t cpus < <(python3 -c 'import os; print(*sorted(os.sched_getaffinity(0)), sep="\n")')
+            (( ${#cpus[@]} >= 4 ))
+            half=$(( ${#cpus[@]} / 2 ))
+            export SCHEDLOCK_DB_CPUS="$(IFS=,; echo "${cpus[*]:0:half}")"
+            workers="$(IFS=,; echo "${cpus[*]:half}")"
+            echo "Database CPUs $SCHEDLOCK_DB_CPUS, producer and worker CPUs $workers" | tee -a "$GITHUB_STEP_SUMMARY"
+            prefix=(taskset -c "$workers")
+          fi
+          "${prefix[@]}" "${test_command[@]}" -- --ignored --nocapture 2>&1 | tee results.txt
       - name: Report sustained throughput diagnostics
-        if: always() && matrix.suite == 'sustained' && hashFiles('diagnostics/phase.txt') != ''
+        if: always() && (matrix.suite == 'sustained' || matrix.suite == 'isolated') && hashFiles('diagnostics/phase.txt') != ''
         run: python3 scripts/capacity_report.py diagnostics | tee diagnostics/summary.md >> "$GITHUB_STEP_SUMMARY"
       - name: Profile database writes and claim CPU
         if: ${{ !cancelled() && (matrix.suite == 'profile' || matrix.suite == 'sustained') }}

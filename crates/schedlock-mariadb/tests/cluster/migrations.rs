@@ -56,3 +56,30 @@ async fn corrupt_definition_does_not_block_claims() {
     );
     store.administer(bad, Command::Discard).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn history_cursor_and_retention_cross_partition_boundary() {
+    let db = Database::ready().await;
+    sqlx::query("ALTER TABLE schedlock_history AUTO_INCREMENT = 99999999")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let job = Trigger::once("test", Utc::now() - Duration::from_secs(1));
+    let id = job.id;
+    db.store.insert(job).await.unwrap();
+    let claims = db
+        .store
+        .claim_due_triggers(1, Duration::from_secs(30))
+        .await
+        .unwrap();
+    db.store.complete_trigger(claims[0].lease).await.unwrap();
+    let first = db.store.history(id, 0, 1).await.unwrap();
+    assert_eq!(first[0].sequence, 99_999_999);
+    let second = db.store.history(id, first[0].sequence, 1).await.unwrap();
+    assert_eq!(second[0].sequence, 100_000_000);
+    assert_eq!(second[0].event.kind, EventKind::Succeeded);
+    let cutoff = Utc::now() + Duration::from_secs(60);
+    assert_eq!(db.store.prune_history(cutoff).await.unwrap(), 2);
+    assert!(db.store.history(id, 0, 10).await.unwrap().is_empty());
+}
