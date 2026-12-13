@@ -9,7 +9,7 @@ case "$backend" in
 esac
 
 # Each test owns its container. Keep the benchmark isolated from other tests.
-args=(--skip sustained_load --test-threads=2)
+args=(--skip sustained_load --skip concurrency_stress --test-threads=2)
 if [[ -n ${LOAD_SECONDS:-} ]]; then
     args=(--exact sustained_load)
 fi

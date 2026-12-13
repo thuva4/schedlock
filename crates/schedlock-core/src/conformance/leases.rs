@@ -259,3 +259,28 @@ pub async fn concurrent_lease_updates(store: Arc<dyn ClusterStore>) {
 async fn memory_concurrent_lease_updates() {
     concurrent_lease_updates(Arc::new(MemoryStore::default())).await;
 }
+
+/// Repeat scheduler and lease races on the same store as completed rows accumulate.
+///
+/// # Panics
+/// Panics on duplicate or missing executions, conflicting writes, or a stalled round.
+pub async fn concurrency_stress(store: Arc<dyn ClusterStore>) {
+    for round in 1..=20 {
+        eprintln!("Concurrency stress round {round}/20");
+        timeout(Duration::from_secs(120), async {
+            clustered_claims(store.clone()).await;
+            // Each race claims the next due row, so finish it before inserting the next.
+            for _ in 0..10 {
+                concurrent_lease_updates(store.clone()).await;
+            }
+        })
+        .await
+        .expect("scheduler or lease race stalled");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "nightly stress test"]
+async fn memory_concurrency_stress() {
+    concurrency_stress(Arc::new(MemoryStore::default())).await;
+}

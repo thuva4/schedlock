@@ -359,7 +359,8 @@ Each workflow also supports a manual run from GitHub Actions.
 | --- | --- | --- |
 | [CI](.github/workflows/ci.yml) | Pull requests and pushes to `main` | Formatting, Clippy, rustdoc, workspace tests, doctests and examples |
 | [Database tests](.github/workflows/integration.yml) | Code changes on pull requests and `main` | PostgreSQL 14 and 16, MariaDB 10.6 and 11.4 |
-| [Compatibility](.github/workflows/compatibility.yml) | Code changes on pull requests and `main` | Feature combinations and public API changes. Pushes to `main` also test macOS and Windows. |
+| [Compatibility](.github/workflows/compatibility.yml) | Code changes on pull requests and `main` | Feature combinations and public API changes. Pushes to `main` also test Linux ARM64, macOS and Windows. |
+| [Nightly tests](.github/workflows/nightly.yml) | Daily at 02:17 UTC | 10,000 randomized cases per property and concurrency stress tests on memory, PostgreSQL and MariaDB |
 | [Security & Drift](.github/workflows/scheduled.yml) | Dependency changes and Mondays at 06:00 UTC | Dependency advisories and the minimum Rust version. Weekly and manual runs also test stable and beta. |
 | [Coverage](.github/workflows/coverage.yml) | Core changes on pull requests and `main`, Mondays at 05:00 UTC | Core line coverage (85% minimum). Weekly and manual runs also report coverage for each SQL store. |
 | [Mutation tests](.github/workflows/mutations.yml) | Mondays at 03:00 UTC | Test whether changes to scheduling and lease logic cause test failures |

@@ -206,6 +206,13 @@ async fn leases() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "nightly stress test, requires Docker"]
+async fn concurrency_stress() {
+    let db = Database::ready().await;
+    conformance::concurrency_stress(db.store).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Docker"]
 async fn sustained_load() {
     let Ok(seconds) = std::env::var("LOAD_SECONDS") else {

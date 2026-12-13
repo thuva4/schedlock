@@ -9,7 +9,7 @@ case "$package" in
         threshold=(--fail-under-lines 85)
         ;;
     postgres|mariadb)
-        tests=(--test cluster -- --ignored --skip sustained_load --test-threads=2)
+        tests=(--test cluster -- --ignored --skip sustained_load --skip concurrency_stress --test-threads=2)
         ;;
     *) echo "Expected core, postgres or mariadb" >&2; exit 2 ;;
 esac

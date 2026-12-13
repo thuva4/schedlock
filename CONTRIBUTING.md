@@ -40,6 +40,25 @@ migration prefix, seed records and upgrade to the current schema twice.
 Add a fixture for any new data transformation. Keep published migrations
 unchanged and append the next migration to both stores' `SCHEMA` constants.
 
+## Nightly tests
+
+The nightly workflow uses a fresh random seed for each run. To reproduce a
+failure, check out the failing commit and use the seed from the run summary.
+
+```sh
+PROPTEST_RNG_SEED=4244822257838727811 PROPTEST_CASES=10000 cargo test --locked -p schedlock-core --all-features --test properties
+```
+
+The stress test runs 20 rounds per store. In each round, ten schedulers
+compete for 100 jobs. The test checks for missing and duplicate executions.
+It then races cancellation, completion and lease renewal ten times.
+Use `core` for the in-memory store or replace it with `postgres` or `mariadb`
+to run with Docker.
+
+```sh
+cargo test --locked -p schedlock-core --all-features --tests -- --ignored --nocapture concurrency_stress
+```
+
 ## Coverage and mutation tests
 
 Install `llvm-tools-preview` with rustup and `cargo-llvm-cov` with Cargo.
