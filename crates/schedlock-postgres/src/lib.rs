@@ -1003,7 +1003,7 @@ impl PostgresStore {
                     lease_id = $5, locked_until = $6, retries = $7, last_error = $8,
                     lease_owner = CASE WHEN $5::varchar IS NULL THEN NULL ELSE lease_owner END,
                     completed_at = CASE WHEN $1='Completed' THEN clock_timestamp() END,
-                    control = $9, definition = $10
+                    control = $9, definition = COALESCE($10, definition)
                  WHERE id = $11",
             )
             .bind(row.state.as_str())
@@ -1015,7 +1015,7 @@ impl PostgresStore {
             .bind(row.retries as i32)
             .bind(&row.last_error)
             .bind(control.as_str())
-            .bind(Json(&row.trigger))
+            .bind((event.kind == EventKind::Rescheduled).then_some(Json(&row.trigger)))
             .bind(&key)
             .execute(&mut *tx)
             .await

@@ -3,7 +3,10 @@
 ## Deploy the schema
 
 Version 0.2 starts with one migration per database engine. Use a fresh
-database or schema with no existing schedlock tables.
+database or schema with no existing schedlock tables. Development builds
+before the first release may have a different checksum or a second migration.
+For those builds, provision a separate fresh schema. Keep any data you need
+in the old schema until you have exported it and tested the transfer.
 
 1. Use one writable database endpoint for every replica. Register the same
    handlers everywhere. Deduplicate effects by UUID and scheduled instant.
@@ -94,6 +97,11 @@ replicas. Test local schedules at transitions.
 
 For short jobs, enable `with_completion_batching()`. A scheduler groups up
 to 128 successful writes per transaction and validates every lease under lock.
+The writer immediately drains available entries. During bursts it waits
+up to 1 ms for more entries, capped at a tenth of the store timeout. Timer
+resolution and scheduling can add latency. The target grows from 16 to 128
+as batches fill and falls after a timeout. At the minimum target the writer
+sends a single entry immediately. Channel closure flushes pending entries.
 Failures and renewals use individual writes. A failed transaction can cause
 several retries. Use a lease duration comfortably above the store timeout.
 The scheduler polls immediately after receiving work, then doubles its idle
@@ -290,12 +298,24 @@ History excludes heartbeat renewals, payloads and handler error text. For
 high-throughput clusters where per-attempt history is unnecessary or too costly,
 call `.with_history(false)` on `PostgresStore`, `MariaDbStore`, or `MemoryStore`
 to skip writing `schedlock_history` rows on claim, completion, retry, and
-administration while preserving completed-row retention timestamps. When
-retaining history at high volume, consider time-partitioning `schedlock_history`
-by `recorded_at` only after redesigning the key. PostgreSQL requires the
-partition column in the primary key. The current `seq` key prevents direct
-conversion. Preserve sequence cursor semantics and test restore and rollback
-before moving data. The shipped schema uses bounded deletes.
+administration while preserving completed-row retention timestamps.
+
+Both databases partition history by the globally unique sequence number.
+The first two ranges end just before 100 million and 200 million. A final
+open-ended partition accepts later events. At 10,000 jobs/s with two events
+per job, each 100 million events takes about 83 minutes. Sequence gaps can
+shorten this interval. The open-ended partition continues to grow unless
+you split it. Plan ranges for your event volume and maintenance interval.
+
+For PostgreSQL, prepare the next range while the tail is empty. In one
+transaction lock the parent, confirm the tail is empty, detach the tail,
+create the new range and reattach the tail with its new lower bound.
+For MariaDB use `REORGANIZE PARTITION history_tail` with the next range
+and a new `MAXVALUE` partition. Schedule DDL in a maintenance window.
+Sequence order can differ from commit time. Check every event against the
+retention cutoff before retiring a range and exclude concurrent writes.
+The normal retention API works without manual partition changes.
+
 Run `prune_history(cutoff)` with an approved UTC retention cutoff. Each call
 deletes up to 1,000 older events. Repeat until the returned count is zero.
 Alternatively, spawn `run_retention(store, RetentionConfig::default(), stop)`
@@ -442,7 +462,8 @@ The SQL artifacts include the runner capacity and Rust version.
 
 Include index maintenance in the write budget. PostgreSQL has eight indexes
 on `schedlock_triggers`, including the primary key and unique registration
-index. State changes update indexed columns
+index. Only registered jobs enter the partial registration index.
+State changes update indexed columns
 and prevent heap-only tuple (HOT) updates. Partial indexes apply only to
 matching rows. Measure WAL volume, dead tuples and autovacuum activity over
 a full claim, completion and retention cycle. InnoDB secondary indexes
@@ -496,6 +517,15 @@ time to observe the count. The test verifies all 720,000 occurrence keys,
 their scheduled times, completed states and single deliveries. A separate
 crash drill checks recovery after a committed effect. History stays enabled.
 
+### Isolate worker and database CPUs
+
+Select `isolated` for a manual run of the same sustained test. On a runner
+with at least four logical CPUs, Docker pins the database to the first half
+and `taskset` pins the producer and worker processes to the rest. The summary
+shows the assignment. Disk, memory and network remain shared. Compare this
+result with `sustained` on the same runner class. Both use the same rate
+thresholds, durability settings and correctness checks.
+
 ### Diagnose a missed throughput target
 
 The sustained GitHub job publishes a summary and a `diagnostics/` directory
@@ -538,14 +568,17 @@ profiles without the sustained load. The `sustained` jobs also run them in
 fresh containers after the load test, even if the throughput check fails.
 Each job publishes `profile.csv` and the test log with its artifacts.
 
-The PostgreSQL comparison uses two fresh databases with the same indexes.
-One uses the PostgreSQL default fillfactor. The other uses the value of 50
-from the schedlock migration.
+The PostgreSQL comparison uses five fresh databases. The first two have a
+full registration index and the default TOAST threshold. They compare the
+default fillfactor with 50. The third uses the release schema with a partial
+registration index, a lower TOAST threshold and fillfactor 50. The final two repeat the
+second and third layouts with a less compressible 1 KiB hexadecimal string.
 Each processes 8,192 one-shot jobs in batches of 128. Each job has a 1 KiB
 payload and two history events. The test measures the change in the
 cluster's WAL insert position from the first insert through the final
 completion. It also reports trigger table and index sizes. Compare bytes
-per job across the two layouts. Background writes can affect the totals.
+per job across layouts. Background writes can affect the totals. The repeated
+payload compresses easily. Measure representative data before sizing storage.
 
 The MariaDB profile uses a single database session for each batch size.
 After warm-up, it profiles ten claims of 32 jobs and ten claims of 128 jobs.
@@ -554,6 +587,14 @@ microseconds for selection, lease updates, history inserts and commit.
 These measurements exclude the Rust client and the rest of the workload.
 Compare them with the sustained run's end-to-end claim latency. The
 profiler itself adds overhead, and server activity can affect CPU samples.
+
+The MariaDB `uuid.csv` artifact compares `VARCHAR(36)` and `BINARY(16)`
+trigger IDs on disposable copies of the trigger table. Each layout runs
+twice in reverse order across the two pairs. After one warm-up, each run
+times 32 batches of 128 jobs. Client times include selecting and decoding
+IDs and updating leases with JSON token pairs. They exclude commit and history.
+Binary keys require conversion from the JSON UUID strings. The release schema
+continues to use text UUIDs.
 
 The selection query reads the virtual handler name only when a worker
 excludes handlers. For a batch of jobs with the same lease expiry and no
@@ -574,7 +615,8 @@ To reproduce the workload, use these settings.
   needs replacement workers for failed partitions.
 - Use a bounded [ledger writer](../crates/schedlock/tests/capacity/ledger.rs)
   per process. Each handler waits for its effect to commit. Each statement
-  can insert up to 128 effects. The ledger detects duplicate deliveries.
+  can insert up to 128 effects. The ledger uses the same adaptive batch
+  policy with a 1 ms window and detects duplicate deliveries.
 - PostgreSQL uses 512 MiB shared buffers, a 4 GiB WAL size target and a
   15-minute checkpoint timeout. MariaDB uses a 1 GiB buffer pool and a
   1 GiB redo log. The test keeps durable commits enabled.
@@ -588,6 +630,13 @@ PostgreSQL sets `fillfactor = 50` on `schedlock_triggers`. Inserts leave room
 for claim and completion updates on the same page. This can reduce WAL when
 the job definition stays unchanged. A queue with many future jobs can use
 more pages before workers claim them.
+
+PostgreSQL also sets `toast_tuple_target = 512`. PostgreSQL can compress a
+definition or move it to TOAST storage, where changes to the lease and state
+can reuse the existing value. Small definitions can remain inline. InnoDB
+manages overflow pages separately. Both stores read only mutable state and
+identifiers for batch completion. Administrative commands send a new
+definition only when rescheduling. Neither store copies the payload into history.
 
 These settings target short, batchable jobs. Test actual handlers and
 replication latency before sizing a deployment. At 10,000 one-shots/s

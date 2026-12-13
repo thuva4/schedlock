@@ -18,9 +18,19 @@ async fn measure() {
     println!(
         "profile,layout,jobs,wal_bytes,wal_bytes_per_job,trigger_table_bytes,trigger_index_bytes"
     );
-    for layout in ["postgres_default", "initial", "schedlock"] {
+    // The sustained workload is highly compressible. Also compare the same
+    // 1 KiB of hex data across layouts to exercise out-of-line storage.
+    let hex: String = (0..32).map(|_| Uuid::new_v4().simple().to_string()).collect();
+    let repeated = "x".repeat(1024);
+    for (layout, payload) in [
+        ("postgres_default", &repeated),
+        ("initial", &repeated),
+        ("schedlock", &repeated),
+        ("initial_hex", &hex),
+        ("schedlock_hex", &hex),
+    ] {
         let db = Database::ready().await;
-        if layout != "schedlock" {
+        if !layout.starts_with("schedlock") {
             sqlx::raw_sql(
                 "ALTER TABLE schedlock_triggers RESET (toast_tuple_target);
                  DROP INDEX schedlock_registered;
@@ -40,7 +50,7 @@ async fn measure() {
         let due = Utc::now() - Duration::from_secs(1);
         for _ in 0..BATCHES {
             let jobs = (0..BATCH)
-                .map(|_| Trigger::once("profile", due).payload("x".repeat(1024)))
+                .map(|_| Trigger::once("profile", due).payload(payload.clone()))
                 .collect();
             db.store
                 .insert_batch(&Route::default(), jobs)

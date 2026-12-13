@@ -7,7 +7,7 @@ use super::*;
 pub async fn administration(store: Arc<dyn AdminStore>) {
     let due = Utc::now() - chrono::Duration::minutes(1);
     let ttl = Duration::from_secs(20);
-    let trigger = Trigger::once("admin", due);
+    let trigger = Trigger::once("admin", due).payload("preserved".repeat(1024));
     let id = trigger.id;
     store.insert(trigger).await.unwrap();
     store.administer(id, Command::Pause).await.unwrap();
@@ -43,6 +43,7 @@ pub async fn administration(store: Arc<dyn AdminStore>) {
         .unwrap()
         .pop()
         .unwrap();
+    assert_eq!(claim.job.payload, "preserved".repeat(1024));
     assert!(store.administer(id, Command::Pause).await.is_err());
     store
         .fail_trigger(claim.lease, "failure".into())

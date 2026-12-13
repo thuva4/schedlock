@@ -917,7 +917,7 @@ impl MariaDbStore {
                     lease_id = ?, locked_until = ?, retries = ?, last_error = ?,
                     lease_owner = IF(? IS NULL, NULL, lease_owner),
                     completed_at = IF(?, UTC_TIMESTAMP(6), NULL),
-                    control = ?, definition = ?
+                    control = ?, definition = COALESCE(?, definition)
                  WHERE id = ?",
             )
             .bind(row.state.as_str())
@@ -931,7 +931,7 @@ impl MariaDbStore {
             .bind(row.lease_id.map(|id| id.to_string()))
             .bind(row.state == State::Completed)
             .bind(control.as_str())
-            .bind(Json(&row.trigger))
+            .bind((event.kind == EventKind::Rescheduled).then_some(Json(&row.trigger)))
             .bind(&key)
             .execute(&mut *tx)
             .await
