@@ -1,6 +1,15 @@
-name: Scheduled Security & Drift
+name: Security & Drift
 
 on:
+  push:
+    branches: [main]
+    paths: &dependencies
+      - '**/Cargo.toml'
+      - Cargo.lock
+      - scripts/review-audit.py
+      - .github/workflows/scheduled.yml
+  pull_request:
+    paths: *dependencies
   schedule:
     - cron: '0 6 * * 1'
   workflow_dispatch:
@@ -9,7 +18,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 defaults:
@@ -35,9 +44,27 @@ jobs:
       - name: Check dependency advisories
         run: |
           cargo audit --json > "$RUNNER_TEMP/audit.json" || test "$?" -eq 1
-          python3 scripts/review-audit.py < "$RUNNER_TEMP/audit.json"
+          python3 scripts/review-audit.py < "$RUNNER_TEMP/audit.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  msrv:
+    name: Minimum supported Rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read the workspace Rust version
+        id: rust
+        run: |
+          python3 -c 'import tomllib; print("version=" + tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["rust-version"])' >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Test workspace on the minimum toolchain
+        run: cargo test --locked --workspace --all-features
 
   toolchain:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     name: Toolchain (${{ matrix.toolchain }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -58,6 +85,4 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
       - name: Run core tests
-        run: |
-          cargo test --locked -p schedlock-core --all-features --lib
-          cargo test --locked -p schedlock-core --all-features --test contract --test resilience --test otel
+        run: cargo test --locked -p schedlock-core --all-features

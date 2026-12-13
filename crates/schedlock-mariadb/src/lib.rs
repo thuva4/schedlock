@@ -550,7 +550,7 @@ impl MariaDbStore {
                 .map_err(SchedError::store)
                 .and_then(Record::try_from)
                 .and_then(|mut row| {
-                    row.trigger.validate_definition()?;
+                    row.trigger.validate_stored()?;
                     let (claim, event) = row.claim_event(at, ttl)?;
                     Ok((row, claim, event))
                 });
@@ -1404,7 +1404,7 @@ impl OutboxStore for MariaDbStore {
                 .await
                 .map_err(db_error)?;
             let mut source = Record::try_from(Row::from_row(&raw).map_err(SchedError::store)?)?;
-            let delivery = Record::pending(source.delivery())?;
+            let delivery = source.pending_delivery()?;
             let id = delivery.trigger.id;
             let event = source
                 .update_event(lease, at, Update::Complete, self.jitter)?

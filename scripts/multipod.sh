@@ -94,6 +94,9 @@ occurrence=$(sed -n 's/^occurrence=//p' "$build/interruption")
 k delete pod "$victim" --grace-period=1 --timeout=60s
 k rollout status deployment/workers --timeout=90s
 k exec driver -- env POD_ACTION=recover "OCCURRENCE=$occurrence" /runner --ignored --exact capacity --nocapture
+if [[ ${3:-} == --recovery-only ]]; then
+    exit 0
+fi
 k scale deployment/workers --replicas=2
 k rollout status deployment/workers --timeout=90s
 k get pods -o wide

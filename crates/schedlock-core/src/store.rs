@@ -146,7 +146,21 @@ impl Record {
     /// Rejects invalid definitions before persistence.
     pub fn pending(trigger: Trigger) -> Result<Self> {
         let at = trigger.validate()?;
-        Ok(Self {
+        Ok(Self::new_pending(trigger, at))
+    }
+
+    #[doc(hidden)]
+    pub fn pending_delivery(&self) -> Result<Self> {
+        Self::pending_stored(self.delivery())
+    }
+
+    pub(crate) fn pending_stored(trigger: Trigger) -> Result<Self> {
+        let at = trigger.validate_stored()?;
+        Ok(Self::new_pending(trigger, at))
+    }
+
+    fn new_pending(trigger: Trigger, at: Timestamp) -> Self {
+        Self {
             trigger,
             state: State::Pending,
             scheduled_at: at,
@@ -156,7 +170,7 @@ impl Record {
             locked_until: None,
             retries: 0,
             last_error: None,
-        })
+        }
     }
 
     fn advance(&mut self, next: Option<Timestamp>) {
@@ -811,7 +825,7 @@ impl OutboxStore for MemoryStore {
             .ok_or(SchedError::LeaseLost)?
             .0
             .clone();
-        let delivery = Record::pending(row.delivery())?;
+        let delivery = row.pending_delivery()?;
         let id = delivery.trigger.id;
         let event = row
             .update_event(

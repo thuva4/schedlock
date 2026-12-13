@@ -2,3 +2,5 @@
 .env
 .DS_Store
 /docs/SPEC.md
+/mutants.out/
+/mutants.out.old/

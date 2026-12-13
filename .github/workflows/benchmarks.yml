@@ -1,0 +1,111 @@
+name: Benchmarks
+
+# Measure the release commit independently of crates.io publishing.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Benchmark suite
+        type: choice
+        default: all
+        options: [all, core, load, capacity, sustained, kubernetes]
+      backend:
+        description: Database backend for SQL benchmarks
+        type: choice
+        default: all
+        options: [all, postgres, mariadb]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  RUST_BACKTRACE: 1
+
+jobs:
+  core:
+    name: In-memory throughput
+    if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'core'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Measure claims and completions
+        run: |
+          cargo bench --locked -p schedlock-core --bench throughput | tee throughput.txt
+          {
+            echo '### In-memory throughput'
+            echo '```text'
+            cat throughput.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: throughput-${{ github.sha }}
+          path: throughput.txt
+
+  database:
+    name: ${{ matrix.suite }} (${{ matrix.backend }})
+    if: inputs.suite != 'core'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: ${{ fromJSON(inputs.backend == 'postgres' && '["postgres"]' || inputs.backend == 'mariadb' && '["mariadb"]' || '["postgres","mariadb"]') }}
+        suite: ${{ fromJSON(inputs.suite && inputs.suite != 'all' && format('["{0}"]', inputs.suite) || '["load","capacity","sustained","kubernetes"]') }}
+    env:
+      DB_BACKEND: ${{ matrix.backend }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Record runner capacity
+        run: |
+          {
+            echo "### $GITHUB_REF_NAME ($GITHUB_SHA)"
+            echo '```text'
+            rustc -V
+            echo "CPUs: $(nproc)"
+            free -h
+            df -h .
+            echo '```'
+          } | tee runner.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Measure load on each database version
+        if: matrix.suite == 'load'
+        env:
+          LOAD_SECONDS: '30'
+        run: |
+          bash scripts/cluster.sh "$DB_BACKEND" | tee results.txt
+          sed -n -e 's/^::group::/### /p' -e 's/.*schedlock load: /- /p' results.txt >> "$GITHUB_STEP_SUMMARY"
+          grep -q 'schedlock load:' results.txt
+      - name: Measure worker recovery and throughput
+        if: matrix.suite == 'capacity' || matrix.suite == 'sustained'
+        env:
+          SCHEDLOCK_10K: ${{ matrix.suite == 'sustained' && '1' || '0' }}
+        run: cargo test --release --locked -p schedlock --all-features --test capacity -- --ignored --nocapture | tee results.txt
+      - name: Create disposable kind cluster
+        if: matrix.suite == 'kubernetes'
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: schedlock
+      - name: Measure throughput after pod recovery
+        if: matrix.suite == 'kubernetes'
+        run: bash scripts/multipod.sh "$DB_BACKEND" schedlock | tee results.txt
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ${{ matrix.suite }}-${{ matrix.backend }}-${{ github.sha }}
+          path: |
+            runner.md
+            results.txt

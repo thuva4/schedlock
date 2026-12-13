@@ -175,12 +175,12 @@ impl Record {
             Command::Reschedule(schedule) if waiting => {
                 let mut trigger = self.trigger.clone();
                 trigger.schedule = schedule;
-                *self = Self::pending(trigger)?;
+                *self = Self::pending_stored(trigger)?;
                 event.scheduled_at = self.scheduled_at;
                 EventKind::Rescheduled
             }
             Command::Replay if self.state == State::DeadLetter => {
-                self.trigger.validate()?;
+                self.trigger.validate_stored()?;
                 // Before 0002, exhausting retries cleared the frozen successor.
                 // Only rebuild a missing one. A new dead letter keeps its original tick.
                 if self.resume_at.is_none() {

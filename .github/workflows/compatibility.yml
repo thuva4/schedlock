@@ -1,0 +1,80 @@
+name: Compatibility
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md']
+  pull_request:
+    paths-ignore: ['**/*.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  RUST_BACKTRACE: 1
+
+jobs:
+  api:
+    name: Features and public API
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check feature matrix
+        run: |
+          cargo check -p schedlock --no-default-features --locked
+          cargo check -p schedlock-core --tests --no-default-features --locked
+          cargo check -p schedlock --features postgres --locked
+          cargo check -p schedlock --features mariadb --locked
+          cargo check -p schedlock --features opentelemetry --locked
+      # A force-push can leave the previous main tip outside the checkout.
+      - name: Fetch the previous API baseline after a force-push
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.forced
+        env:
+          BASELINE_REV: ${{ github.event.before }}
+        run: |
+          if ! git rev-parse --verify --quiet "$BASELINE_REV^{commit}" >/dev/null; then
+            git fetch --no-tags --depth=1 origin "$BASELINE_REV"
+          fi
+      - name: Check public API compatibility
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before != '0000000000000000000000000000000000000000')
+        with:
+          baseline-rev: ${{ github.event.pull_request.base.sha || github.event.before }}
+          feature-group: all-features
+
+  cross-platform:
+    name: Core (${{ matrix.os }})
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check workspace compilation
+        run: cargo check --workspace --all-features --locked
+      - name: Run core tests
+        run: cargo test --locked -p schedlock-core --all-features
+      - name: Smoke-test once example
+        run: cargo run --locked -p schedlock --example once

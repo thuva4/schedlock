@@ -29,6 +29,10 @@ tokio-util = "0.7"
 tracing = "0.1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
-# Keep this build-time proc macro loadable by macOS dyld in release builds.
+# Keep this build-time proc macro loadable by macOS dyld, including CI builds
+# that disable debug information.
+[profile.dev.package.sqlx-macros]
+strip = false
+
 [profile.release.package.sqlx-macros]
 strip = false

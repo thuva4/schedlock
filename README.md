@@ -5,7 +5,7 @@
 **Durable, leaderless async job scheduling for Rust backed by PostgreSQL or MariaDB.**
 
 [![CI](https://github.com/thuva4/schedlock/actions/workflows/ci.yml/badge.svg)](https://github.com/thuva4/schedlock/actions/workflows/ci.yml)
-[![Scheduled Security & Drift](https://github.com/thuva4/schedlock/actions/workflows/scheduled.yml/badge.svg)](https://github.com/thuva4/schedlock/actions/workflows/scheduled.yml)
+[![Security & Drift](https://github.com/thuva4/schedlock/actions/workflows/scheduled.yml/badge.svg)](https://github.com/thuva4/schedlock/actions/workflows/scheduled.yml)
 ![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)
 ![Backends](https://img.shields.io/badge/backends-PostgreSQL%2014%2B%20%7C%20MariaDB%2010.6%2B-336791.svg)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
@@ -343,28 +343,33 @@ asynchronous so the runtime can renew leases.
 
 ## Verification & CI
 
-Run the local Rust suite and Docker-backed Testcontainers checks:
+Run `make check` for the same checks as CI. The two database commands also
+require Docker. See [Contributing](CONTRIBUTING.md) for the regression test
+policy and instructions for coverage and mutation tests.
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
-cargo test --locked -p schedlock-core --all-features --lib
-cargo test --locked -p schedlock-core --all-features --test contract --test resilience --test otel
-cargo test --locked --workspace --all-features --doc
-cargo test -p schedlock-postgres --test cluster -- --ignored
-cargo test -p schedlock-mariadb --test cluster -- --ignored
+make check
+bash scripts/cluster.sh postgres
+bash scripts/cluster.sh mariadb
 ```
 
-The last two commands require Docker and start isolated database containers.
-GitHub Actions runs:
+Each workflow also supports a manual run from GitHub Actions.
 
-| Workflow / Job | Trigger | What it verifies |
+| Workflow | Automatic trigger | Checks |
 | --- | --- | --- |
-| `Rust, docs & security` | Push to `main`, PR, manual | Formatting, Clippy, feature matrix, rustdoc, core/doc tests, examples, throughput bench, `cargo-audit`, `cargo-semver-checks` |
-| `Core (macos-latest, windows-latest)` | Push to `main`, PR (code changes) | Cross-platform workspace compilation, core tests, and `once` example |
-| `Integration (postgres, mariadb)` | Push to `main`, PR (code changes) | PG 14 & 16 and MariaDB 10.6 & 11.4 cluster suites, `scripts/failover.sh`, burst/capacity drills, and 3-pod `kind` Kubernetes rolling upgrade & >=500/s gate (`scripts/multipod.sh`) |
-| `Sustained 10k` | Manual `workflow_dispatch` | Selectable backend (`all`, `postgres`, `mariadb`) verifying 10,000 durable completions/s over 60 seconds |
-| `Scheduled Security & Drift` | Weekly (Monday 06:00 UTC) | `cargo-audit` advisory check plus `stable` and `beta` toolchain checks |
+| [CI](.github/workflows/ci.yml) | Pull requests and pushes to `main` | Formatting, Clippy, rustdoc, workspace tests, doctests and examples |
+| [Database tests](.github/workflows/integration.yml) | Code changes on pull requests and `main` | PostgreSQL 14 and 16, MariaDB 10.6 and 11.4 |
+| [Compatibility](.github/workflows/compatibility.yml) | Code changes on pull requests and `main` | Feature combinations and public API changes. Pushes to `main` also test macOS and Windows. |
+| [Security & Drift](.github/workflows/scheduled.yml) | Dependency changes and Mondays at 06:00 UTC | Dependency advisories and the minimum Rust version. Weekly and manual runs also test stable and beta. |
+| [Coverage](.github/workflows/coverage.yml) | Core changes on pull requests and `main`, Mondays at 05:00 UTC | Core line coverage (85% minimum). Weekly and manual runs also report coverage for each SQL store. |
+| [Mutation tests](.github/workflows/mutations.yml) | Mondays at 03:00 UTC | Test whether changes to scheduling and lease logic cause test failures |
+| [Recovery drills](.github/workflows/recovery.yml) | Mondays at 04:00 UTC | Database failover, Kubernetes rolling upgrades and pod recovery |
+| [Benchmarks](.github/workflows/benchmarks.yml) | Tags matching `v*` | In-memory throughput, SQL load, bursts, sustained 10,000 jobs/s and Kubernetes capacity |
+| [Release](.github/workflows/release.yml) | Tags matching `v*` | Verify the version and publish to crates.io. Manual runs use `--dry-run`. |
+
+Benchmarks run independently of publishing. The Actions run contains a summary
+and downloadable results for each benchmark. Select a suite and backend in
+**Benchmarks** to repeat a measurement without creating a release.
 
 See the [verification procedures](docs/OPERATIONS.md#verify-a-deployment) for
 full reproduction steps.
@@ -382,7 +387,7 @@ full reproduction steps.
 facade. `Trigger`, `RetryPolicy`, `Update`, and new control/event enums are
 non-exhaustive—use constructors/builders and include wildcard match arms. Keep
 database migrations in numerical sequence; CI checks SemVer compatibility against
-the base revision and tests upgrades from the original `0001` schema.
+the base revision and tests upgrades from each earlier schema.
 
 ## License
 

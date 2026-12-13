@@ -195,7 +195,11 @@ A dispatcher advances the leased schedule and inserts a one-shot delivery in
 one transaction. Source success means the handoff committed. It gives no
 guarantee about delivery downstream. The destination inherits the handler,
 scheduled time and retry policy. The new payload contains `trigger_id` and
-`payload`. Keep destination capacity separate from the dispatch limit.
+`payload`. The 1 MiB limit applies to the encoded source payload, including
+JSON escapes. The scheduler adds 64 bytes for the outbox envelope. Upgrade
+destination workers before forwarding payloads near this limit. Older workers
+can quarantine deliveries larger than 1 MiB. Keep destination capacity separate
+from the dispatch limit.
 
 Run a normal scheduler on the destination. Register a handler that executes
 the work or submits it through your broker client and awaits acknowledgement.
@@ -441,13 +445,13 @@ create disposable database pairs and kill their own primary containers.
 They never use the application's connection URL.
 
 ```sh
-cargo test --locked -p schedlock-core --all-features --test contract --test resilience --test otel
+cargo test --locked --workspace --all-features
 cargo run --locked -p schedlock --example operations
 cargo bench --locked -p schedlock-core --bench throughput
 DB_BACKEND=postgres cargo test --release --locked -p schedlock --all-features --test capacity -- --ignored --nocapture
 DB_BACKEND=mariadb cargo test --release --locked -p schedlock --all-features --test capacity -- --ignored --nocapture
-LOAD_SECONDS=300 cargo test --locked -p schedlock-postgres --test cluster -- --ignored --nocapture
-LOAD_SECONDS=300 cargo test --locked -p schedlock-mariadb --test cluster -- --ignored --nocapture
+LOAD_SECONDS=300 bash scripts/cluster.sh postgres
+LOAD_SECONDS=300 bash scripts/cluster.sh mariadb
 bash scripts/failover.sh postgres
 bash scripts/failover.sh mariadb
 ```
@@ -455,10 +459,11 @@ bash scripts/failover.sh mariadb
 The microbenchmark measures in-memory claims and completions in batches of
 32, excluding setup. The load test uses four schedulers and waves of 64 jobs.
 It reports throughput and submission-to-handler latency at p50, p95 and p99.
-Every wave checks distinct job IDs and persisted completion. CI runs 30 seconds
-per database version. Compare repeated runs on deployment hardware using the
-same workload and retain the output. These measurements do not predict
-capacity for production handlers.
+Every wave checks distinct job IDs and persisted completion. The **Database tests**
+workflow checks each version without the load phase. The **Benchmarks** workflow
+sets `LOAD_SECONDS=30` to run only the load test for each version. Compare repeated runs on deployment
+hardware using the same workload and retain the output. These measurements
+do not predict capacity for production handlers.
 
 The failover drill replicates 256 waiting jobs and a running claim to the standby.
 It stops the primary
@@ -468,6 +473,19 @@ loses ownership, the replacement receives the original occurrence and one
 completion reaches durable history.
 
 ## Measure throughput and recovery
+
+Pushing a `v*` tag starts [Benchmarks](../.github/workflows/benchmarks.yml)
+and [Release](../.github/workflows/release.yml) independently. A benchmark
+failure marks the benchmark run as failed and leaves publishing unaffected.
+A manual release dry run does not start benchmarks.
+
+To repeat a measurement, open **Actions → Benchmarks → Run workflow**.
+Choose the revision, suite and database backend. The `core` suite uses only
+memory. The `load` suite tests every supported version of the selected backend.
+The `capacity`, `sustained` and `kubernetes` suites run separately on PostgreSQL
+16 or MariaDB 11.4. Use `all` for both selectors to repeat the release measurements.
+Compare the job summaries and download the artifacts named with the commit SHA.
+The SQL artifacts include the runner capacity and Rust version.
 
 Include index maintenance in the write budget. At migration 0008,
 PostgreSQL has ten indexes on `schedlock_triggers`, including the primary
@@ -509,12 +527,9 @@ using these measurements to size a deployment.
 ## Sustained throughput test
 
 Use a dedicated Docker runner to measure capacity. Run each backend separately.
-To run both sustained jobs on GitHub-hosted runners, select **Run workflow**
-in the CI workflow. The dispatch form lets you choose the backend (`all`,
-`postgres`, or `mariadb`) and defaults to running the sustained 10k jobs
-without re-running the regular integration matrix. Pushes and pull requests
-still run the shorter capacity and burst tests. The sustained threshold applies
-only to the manual jobs.
+For a manual run on GitHub, select `sustained` in **Benchmarks**. Choose
+`postgres`, `mariadb` or `all`. The same throughput threshold applies to
+manual and release measurements.
 
 ```sh
 SCHEDLOCK_10K=1 DB_BACKEND=postgres cargo test --release --locked -p schedlock --all-features --test capacity -- --ignored --nocapture
@@ -561,6 +576,11 @@ rows/s. Run a longer test that includes retention, backups and failover.
 
 ## Kubernetes capacity gate
 
+The weekly [Recovery drills](../.github/workflows/recovery.yml) workflow runs
+the primary failover and Kubernetes recovery checks for each backend. It passes
+`--recovery-only` to `scripts/multipod.sh` to stop after the pod recovers.
+The `kubernetes` benchmark runs the full sequence including the load phases.
+
 The Kubernetes matrix uses a disposable single-node kind cluster for each
 database. Each cluster runs a database, a driver and three active workers.
 Each worker runs a default scheduler and a second scheduler for a limited queue.
@@ -574,7 +594,7 @@ the restored deployment to two workers.
 
 The driver first measures start delay at 500 jobs/s for 30 seconds. It then
 offers 1,200 jobs/s for 60 seconds. Each phase submits batches every 50 ms. Each job has
-a 1 KiB payload and writes a durable effect. CI checks all 87,000 occurrence
+a 1 KiB payload and writes a durable effect. The benchmark checks all 87,000 occurrence
 keys, attempts, completion states and participation by both remaining workers.
 In the higher-load phase, both the rate at cutoff and the rate including drain must
 reach 500/s. The job summary reports p99 start delay and whether both rates

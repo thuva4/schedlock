@@ -421,10 +421,30 @@ impl Trigger {
     }
 
     pub(crate) fn validate(&self) -> Result<Timestamp> {
+        self.validate_payload(&self.payload)
+    }
+
+    // Only stored records and internally generated deliveries can use the
+    // envelope allowance. Every producer entry point validates the full JSON.
+    #[doc(hidden)]
+    pub fn validate_stored(&self) -> Result<Timestamp> {
+        if let Some(envelope) = self.payload.as_object()
+            && envelope.len() == 2
+            && let Some(id) = envelope.get("trigger_id").and_then(JobPayload::as_str)
+            && id.len() == 36
+            && Uuid::parse_str(id).is_ok()
+            && let Some(payload) = envelope.get("payload")
+        {
+            return self.validate_payload(payload);
+        }
+        self.validate()
+    }
+
+    fn validate_payload(&self, payload: &JobPayload) -> Result<Timestamp> {
         if self.handler.trim().is_empty()
             || self.handler.len() > MAX_HANDLER_LEN
             || self.handler.contains('\0')
-            || !payload_fits(&self.payload)
+            || !payload_fits(payload)
             || self.retry.max_retries > i32::MAX as u32
             || self.retry.base > self.retry.cap
             || self.retry.cap > MAX_RETRY_CAP
