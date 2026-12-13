@@ -222,3 +222,48 @@ async fn independent_partition_rebalance() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn batch_claims_keep_tokens_bound_to_their_own_jobs() {
+    let db = Database::ready().await;
+    let store = db.store;
+    let due = Utc::now() - Duration::from_secs(5);
+    let ttl = Duration::from_secs(60);
+    // Exercise a full 128-row write and a shorter second write. Reverse
+    // due order relative to insertion so token assignment cannot rely on ID order.
+    for revision in [1, 2] {
+        let route = Route::new("default", 0, revision).unwrap();
+        let worker = Worker::new("batch", route.clone()).unwrap();
+        let jobs: Vec<_> = (0..131)
+            .map(|i| Trigger::once("batch", due - Duration::from_millis(i)))
+            .collect();
+        let expected: Vec<_> = jobs.iter().rev().map(|job| job.id).collect();
+        for chunk in jobs.chunks(100) {
+            store.insert_batch(&route, chunk.to_vec()).await.unwrap();
+        }
+        if revision == 2 {
+            assert!(store.claim_due_triggers(131, ttl).await.unwrap().is_empty());
+        }
+        let claims = store.claim_for(&worker, 131, ttl).await.unwrap();
+        let leases: Vec<_> = claims.iter().map(|c| c.lease).collect();
+        assert_eq!(leases.iter().map(|l| l.id).collect::<Vec<_>>(), expected);
+        let tokens: std::collections::HashSet<_> = leases.iter().map(|l| l.token).collect();
+        assert_eq!(tokens.len(), leases.len());
+        let swapped = Lease {
+            id: leases[0].id,
+            token: leases[1].token,
+        };
+        assert!(matches!(
+            store.complete_trigger(swapped).await,
+            Err(SchedError::LeaseLost)
+        ));
+        for chunk in leases.chunks(128) {
+            let results = store.complete_batch(chunk).await.unwrap();
+            assert_eq!(results.len(), chunk.len());
+            for result in results {
+                result.unwrap();
+            }
+        }
+    }
+}

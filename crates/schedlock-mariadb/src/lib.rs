@@ -486,30 +486,43 @@ impl MariaDbStore {
                 return Err(SchedError::LeaseLost);
             }
         }
-        // IN gives InnoDB four bounded index ranges in one ordered scan.
-        // Omitting it can scan future work ahead of a lower priority.
-        let query = if route.revision() == 1 {
-            "SELECT *, UTC_TIMESTAMP(6) AS _now FROM schedlock_triggers FORCE INDEX (schedlock_revision)
-             WHERE queue_name=? AND partition_id=? AND min_revision=?
-               AND priority IN (0,1,2,3) AND due_at<=UTC_TIMESTAMP(6)
-               AND (? IS NULL OR handler_name IS NULL OR NOT JSON_CONTAINS(?,JSON_QUOTE(CONVERT(handler_name USING utf8mb4))))
-             ORDER BY priority,due_at,id LIMIT ? FOR UPDATE SKIP LOCKED"
-        } else {
-            "SELECT *, UTC_TIMESTAMP(6) AS _now FROM schedlock_triggers FORCE INDEX (schedlock_due)
-             WHERE queue_name=? AND partition_id=? AND min_revision<=?
-               AND priority IN (0,1,2,3) AND due_at<=UTC_TIMESTAMP(6)
-               AND (? IS NULL OR handler_name IS NULL OR NOT JSON_CONTAINS(?,JSON_QUOTE(CONVERT(handler_name USING utf8mb4))))
-             ORDER BY priority,due_at,id LIMIT ? FOR UPDATE SKIP LOCKED"
-        };
-        let excluded =
-            (!worker.excluded_handlers().is_empty()).then(|| Json(worker.excluded_handlers()));
-        let rows = sqlx::query(query)
-            .bind(route.queue())
-            .bind(i32::from(route.partition()))
-            .bind(i32::from(route.revision()))
-            .bind(excluded.as_ref())
-            .bind(excluded.as_ref())
-            .bind(i64::from(limit))
+        // Project only the persisted record. Even referencing the virtual
+        // handler_name in an optional predicate can force JSON extraction.
+        let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
+            "SELECT id, definition, state, scheduled_at, available_at, resume_at,
+                    lease_id, locked_until, retries, last_error, UTC_TIMESTAMP(6) AS _now
+             FROM schedlock_triggers FORCE INDEX ",
+        );
+        let first_revision = route.revision() == 1;
+        query
+            .push(if first_revision {
+                "(schedlock_revision)"
+            } else {
+                "(schedlock_due)"
+            })
+            .push(" WHERE queue_name=")
+            .push_bind(route.queue())
+            .push(" AND partition_id=")
+            .push_bind(i32::from(route.partition()))
+            .push(if first_revision {
+                " AND min_revision="
+            } else {
+                " AND min_revision<="
+            })
+            .push_bind(i32::from(route.revision()))
+            // Keep each priority's scan bounded by its due time.
+            .push(" AND priority IN (0,1,2,3) AND due_at<=UTC_TIMESTAMP(6)");
+        if !worker.excluded_handlers().is_empty() {
+            query
+                .push(" AND (handler_name IS NULL OR NOT JSON_CONTAINS(")
+                .push_bind(Json(worker.excluded_handlers()))
+                .push(",JSON_QUOTE(CONVERT(handler_name USING utf8mb4))))");
+        }
+        let rows = query
+            .push(" ORDER BY priority,due_at,id LIMIT ")
+            .push_bind(i64::from(limit))
+            .push(" FOR UPDATE SKIP LOCKED")
+            .build()
             .fetch_all(&mut *tx)
             .await
             .map_err(db_error)?;
@@ -1025,26 +1038,29 @@ async fn write_batch(
                     && r.locked_until == batch[0].0.locked_until
             })
         {
-            // Only the token differs across these leases. Avoid constructing
-            // a separate CASE expression for every unchanged column.
-            let mut write = sqlx::QueryBuilder::<sqlx::MySql>::new(
-                "UPDATE schedlock_triggers SET state='Running', resume_at=NULL,
-                 completed_at=NULL, lease_owner=",
-            );
-            write
-                .push_bind(owner)
-                .push(", locked_until=")
-                .push_bind(batch[0].0.locked_until);
-            write.push(", lease_id=CASE id");
-            for (row, _) in batch {
-                write
-                    .push(" WHEN ")
-                    .push_bind(row.id.to_string())
-                    .push(" THEN ")
-                    .push_bind(row.lease_id.map(|token| token.to_string()));
+            // Drive one primary-key lookup per locked row from a bound list
+            // of (job, token) pairs. The statement is reusable at any batch
+            // size and avoids evaluating a long CASE for each row.
+            let tokens: Vec<_> = batch.iter().map(|(r, _)| (r.id, r.lease_id)).collect();
+            let updated = sqlx::query(
+                "UPDATE JSON_TABLE(?, '$[*]' COLUMNS (
+                     job_id VARCHAR(36) CHARACTER SET ascii PATH '$[0]',
+                     token VARCHAR(36) CHARACTER SET ascii PATH '$[1]'
+                 )) AS leases
+                 STRAIGHT_JOIN schedlock_triggers AS t FORCE INDEX (PRIMARY)
+                 ON t.id=leases.job_id
+                 SET t.state='Running', t.resume_at=NULL, t.completed_at=NULL,
+                     t.lease_owner=?, t.locked_until=?, t.lease_id=leases.token",
+            )
+            .bind(Json(tokens))
+            .bind(owner)
+            .bind(batch[0].0.locked_until)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_error)?;
+            if updated.rows_affected() != batch.len() as u64 {
+                return Err(SchedError::LeaseLost);
             }
-            write.push(" END");
-            update_ids(conn, write, batch).await?;
         } else {
             let ids: Vec<String> = batch.iter().map(|(r, _)| r.id.to_string()).collect();
             let lease_ids: Vec<Option<String>> = batch

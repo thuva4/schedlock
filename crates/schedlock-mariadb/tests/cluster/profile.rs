@@ -64,7 +64,7 @@ async fn measure() {
             let query: String = row.get_unchecked("Query");
             let stage = if query.starts_with("SELECT ") && query.contains("schedlock_triggers") {
                 "select"
-            } else if query.starts_with("UPDATE schedlock_triggers") {
+            } else if query.starts_with("UPDATE ") && query.contains("schedlock_triggers") {
                 "lease"
             } else if query.starts_with("INSERT INTO schedlock_history") {
                 "history"
